@@ -70,8 +70,9 @@ Method (per delegate)
    other voter gets share / (1 - own votes). Other pools count those votes in the split and send
    their cut to the operator (brohan, goose); the amounts fit both readings, so the share is
    measured again without those votes and that reading is kept only when it lands on a multiple
-   of 5% and the first one clearly doesn't (geops: 52.3% with them, 49.7% without; the real
-   share is 50%). Their payout then counts as operator, and what the own wallets still get at
+   of 5% (within 0.3%) and is clearly rounder than the first, by 0.5% or more (geops: 52.3% with
+   them, 49.7% without; later, with a smaller own wallet, 50.75% with and 50.02% without; the
+   real share is 50%). Their payout then counts as operator, and what the own wallets still get at
    their own address is added back to the share: it comes out of the voters' pool (geops 49.7 + 0.36).
 
 13. Fixed periods. Some pools pay a fixed period per payout (24 h of rewards) at times that drift
@@ -125,6 +126,10 @@ IN_PROGRESS = 5 * 60        # a run whose last tx is younger than this may still
 SHARE_TOLERANCE = 0.3       # % of noise allowed before rounding the share down to a whole percent
 BAND = 0.02                 # +- around the estimate that counts as "on the share"
 MATCH_TOL = 0.015           # redirect amount must match the shortfall within 1.5%
+# method 12: the reading without the operator's own votes is kept when it lands within OWN_ROUND
+# of a multiple of 5% and is at least OWN_MARGIN rounder than the reading with them (in %)
+OWN_ROUND = 0.3
+OWN_MARGIN = 0.5
 CUT_TOL = 0.005             # combined redirect+operator: remainder within 0.5% of forged
 VOTE_LOOKBACK_DAYS = 180    # new voters to measure payout delay from (votes are ~1/day network-wide)
 DELAY_MIN_DAYS = 3          # a voter needs this long for a first (partial) and a full payout
@@ -621,7 +626,7 @@ def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None
         if again[3] is not None:
             # whatever the own wallets still get at their own address comes out of the same pool
             again = again[:3] + (again[3] + sum(paid.get(v, 0) for v in own_voters) / F,)
-        if again[3] is not None and off_round(again[3]) <= 0.5 and off_round(est) >= 1.0:
+        if again[3] is not None and off_round(again[3]) <= OWN_ROUND and off_round(est) >= off_round(again[3]) + OWN_MARGIN:
             ratios, cap, capped, est = again
             redirects = [rd for rd in redirects if rd["operator_part"] <= 0]
         else:                        # the pool counts those votes: a redirect + operator cut
