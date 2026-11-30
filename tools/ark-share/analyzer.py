@@ -63,6 +63,11 @@ Method (per delegate)
    a third into a day a third of that day). So every interval (shifted by the payout delay) is
    measured against the block-weighted average of 1 / votes over it, rebuilt from the vote scan. Without this, a 7k ARK switch
    from one 1M delegate to another moves both shares by ~0.7%, and a 411k joiner moves cams by 3%.
+   Votes also move with voters' balances, with no vote transaction: a voter that already voted
+   for geops with an empty wallet got 40.6k ARK (5% of its votes) two days into a week, and every
+   other voter then read 50.75% instead of 50%, while that voter read 36% and looked like the
+   operator's own wallet (method 12). So transfers of 500+ ARK (network-wide, one scan) to or from
+   a voter change the votes from then on, and such a voter is owed on its balance in each interval.
 
 12. Operator-owned votes. When a recipient's amount is a voter's whole cut plus the operator cut
    (the combined case in 7), that voter is the operator's own wallet: its payout goes to the
@@ -70,9 +75,8 @@ Method (per delegate)
    other voter gets share / (1 - own votes). Other pools count those votes in the split and send
    their cut to the operator (brohan, goose); the amounts fit both readings, so the share is
    measured again without those votes and that reading is kept only when it lands on a multiple
-   of 5% (within 0.3%) and is clearly rounder than the first, by 0.5% or more (geops: 52.3% with
-   them, 49.7% without; later, with a smaller own wallet, 50.75% with and 50.02% without; the
-   real share is 50%). Their payout then counts as operator, and what the own wallets still get at
+   of 5% and the first one clearly doesn't (geops: 52.3% with them, 49.7% without; the real
+   share is 50%). Their payout then counts as operator, and what the own wallets still get at
    their own address is added back to the share: it comes out of the voters' pool (geops 49.7 + 0.36).
 
 13. Fixed periods. Some pools pay a fixed period per payout (24 h of rewards) at times that drift
@@ -126,11 +130,9 @@ IN_PROGRESS = 5 * 60        # a run whose last tx is younger than this may still
 SHARE_TOLERANCE = 0.3       # % of noise allowed before rounding the share down to a whole percent
 BAND = 0.02                 # +- around the estimate that counts as "on the share"
 MATCH_TOL = 0.015           # redirect amount must match the shortfall within 1.5%
-# method 12: the reading without the operator's own votes is kept when it lands within OWN_ROUND
-# of a multiple of 5% and is at least OWN_MARGIN rounder than the reading with them (in %)
-OWN_ROUND = 0.3
-OWN_MARGIN = 0.5
 CUT_TOL = 0.005             # combined redirect+operator: remainder within 0.5% of forged
+BIG_MOVE = 500 * SATOSHI    # transfers this big change a voter's weight enough to matter (method 11)
+MOVES_DAYS = 14             # ...looked up this far back (the window, its boundary and a payout delay)
 VOTE_LOOKBACK_DAYS = 180    # new voters to measure payout delay from (votes are ~1/day network-wide)
 DELAY_MIN_DAYS = 3          # a voter needs this long for a first (partial) and a full payout
 DELAY_SAMPLES = 3
@@ -193,6 +195,30 @@ def fetch_recent_votes(c: Client, now, days=VOTE_LOOKBACK_DAYS):
             break
         latest.setdefault(t["sender"], (ts, t["asset"]["votes"]))
     return latest
+
+
+_moves = None
+
+
+def balance_moves(c: Client, now, days=MOVES_DAYS):
+    """Network-wide transfers of BIG_MOVE or more, newest first -> {address: [(ts, change)]}:
+    + for the recipient, - (amount + fee) for the sender. A voter's weight is its balance, so a
+    deposit or withdrawal changes a delegate's votes without any vote transaction (method 11).
+    Fetched once per run (~30 such transfers a day on mainnet, Nov 2026)."""
+    global _moves
+    if _moves is not None:
+        return _moves
+    moves = defaultdict(list)
+    for t in c.pages(f"/transactions?type=0&typeGroup=1&amount.from={BIG_MOVE}&orderBy=timestamp:desc",
+                     max_pages=20):
+        ts = t["timestamp"]["unix"]
+        if ts < now - days * 86400:
+            break
+        amt = int(t["amount"])
+        moves[t["recipient"]].append((ts, amt))
+        moves[t["sender"]].append((ts, -(amt + int(t["fee"]))))
+    _moves = moves
+    return moves
 
 
 def fetch_first_payouts(c: Client, voter, payer, since, n=10):
@@ -403,10 +429,12 @@ def period_model(addr, boundary_run, runs_window, per_run):
     return alt, nom
 
 
-def voter_ratios(voters, V, addr, boundary_run, runs_window, per_run, v_runs=None, minus=0):
+def voter_ratios(voters, V, addr, boundary_run, runs_window, per_run, v_runs=None, minus=0, w_runs=None):
     """-> {address: (ratio, due at 100%)} measured between each voter's own payouts (method 4).
     v_runs: votes at each payout ([boundary] + window), so interval j is owed on v_runs[j + 1]
-    (method 11). minus: operator-owned votes left out of the split (method 12)."""
+    (method 11). minus: operator-owned votes left out of the split (method 12). w_runs: {voter:
+    [weight in interval j]} for voters whose balance moved (method 11)."""
+    w_runs = w_runs or {}
     cum = [0]
     for p in per_run:
         cum.append(cum[-1] + p["forged"])
@@ -421,8 +449,9 @@ def voter_ratios(voters, V, addr, boundary_run, runs_window, per_run, v_runs=Non
         if last > first and voters[a] > 0:
             got = sum(amt for i, amt in h if i > first)
             if v_runs:
-                due = voters[a] * sum(per_run[j]["forged"] / (v_runs[j + 1] - minus)
-                                      for j in range(first, last))
+                w = w_runs.get(a)
+                due = sum((w[j] if w else voters[a]) * per_run[j]["forged"] / (v_runs[j + 1] - minus)
+                          for j in range(first, last))
             else:
                 due = (cum[last] - cum[first]) * voters[a] / (V - minus)
             out[a] = (got / due, due)
@@ -495,19 +524,25 @@ def match_redirects(est, F, V, voters, paid, seen, n_runs, addr, skip):
     return found
 
 
-def window_votes(V, voters, votes, pk, t0, t1, left_balances):
+def window_votes(V, voters, votes, pk, t0, t1, left_balances, moves=(), join_amount=None):
     """Time-averaged votes over the forging window (t0, t1] (method 11).
     votes: {voter: (ts, [votes])} latest vote tx per wallet; left_balances: {voter: balance} of
-    wallets whose latest vote removed this delegate. -> (votes, [changes])"""
+    wallets whose latest vote removed this delegate; moves: [(ts, change)] of voters' balances;
+    join_amount: {voter: balance when it joined}. -> (votes, [changes])"""
     span = max(1, t1 - t0)
+    join_amount = join_amount or {}
     out, changes = V, []
+    for ts, d in moves:
+        if ts > t0:
+            out -= d * (min(ts, t1) - t0) / span
     for v, (ts, vs) in votes.items():
         if ts <= t0:
             continue
         before = (min(ts, t1) - t0) / span           # share of the window before the vote tx
         if "+" + pk in vs and v in voters:            # joined: not voting before ts
-            out -= voters[v] * before
-            changes.append({"voter": v, "joined": ts, "ark": voters[v] / SATOSHI})
+            amt = join_amount.get(v, voters[v])
+            out -= amt * before
+            changes.append({"voter": v, "joined": ts, "ark": amt / SATOSHI})
         elif "-" + pk in vs and v in left_balances:   # left: was voting until ts
             out += left_balances[v] * before
             changes.append({"voter": v, "left": ts, "ark": left_balances[v] / SATOSHI})
@@ -538,7 +573,7 @@ def estimate_delay(samples, est, rate_per_s, V, voters):
 
 
 def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None,
-            side=None, transfers_only=False, v_window=None, joined=None, v_runs=None):
+            side=None, transfers_only=False, v_window=None, joined=None, v_runs=None, w_runs=None):
     """side: {address: amount} single transfers sent during the window by a multipayment payer
     (operator income). transfers_only: the payer pays everyone with single transfers."""
     side = side or {}
@@ -588,7 +623,7 @@ def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None
     basis = forged["per_run"]
 
     def measure(minus=0):
-        ratios = voter_ratios(voters, V, addr, boundary_run, runs_window, basis, v_runs, minus)
+        ratios = voter_ratios(voters, V, addr, boundary_run, runs_window, basis, v_runs, minus, w_runs)
         cap = detect_cap(paid, voters, addr)
         capped = set(cap[1]) if cap else set()
         pool = [(r, voters[a], due) for a, (r, due) in ratios.items() if a not in capped]
@@ -626,7 +661,7 @@ def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None
         if again[3] is not None:
             # whatever the own wallets still get at their own address comes out of the same pool
             again = again[:3] + (again[3] + sum(paid.get(v, 0) for v in own_voters) / F,)
-        if again[3] is not None and off_round(again[3]) <= OWN_ROUND and off_round(est) >= off_round(again[3]) + OWN_MARGIN:
+        if again[3] is not None and off_round(again[3]) <= 0.5 and off_round(est) >= 1.0:
             ratios, cap, capped, est = again
             redirects = [rd for rd in redirects if rd["operator_part"] <= 0]
         else:                        # the pool counts those votes: a redirect + operator cut
@@ -885,16 +920,30 @@ def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=
             left_bal.update({w["address"]: int(w["balance"]) for w in d["data"]})
         except ApiError:
             pass
-    v_win, changes = window_votes(int(delegate["votes"]), voters, votes, pk, t0, t1, left_bal)
+    # voters' deposits and withdrawals while voting (method 11): {voter: [(ts, change)]}
+    big = balance_moves(c, now)
+    start = brun["ts"] - shift
+    voting_from = {w: ts for w, (ts, vs) in votes.items() if "+" + pk in vs and w in voters}
+    moved = {}
+    for w in voters:
+        ms = [(ts, d) for ts, d in big.get(w, ()) if ts > max(start, voting_from.get(w, 0))]
+        if ms:
+            moved[w] = ms
+    # a voter that joined, then moved funds, had its balance at the time it joined
+    join_amount = {w: voters[w] - sum(d for _, d in moved.get(w, ())) for w in voting_from}
+    all_moves = [m for ms in moved.values() for m in ms]
+    v_win, changes = window_votes(int(delegate["votes"]), voters, votes, pk, t0, t1, left_bal,
+                                  all_moves, join_amount)
     # votes while each interval was forged (shifted by the payout delay). Pools pay by true block
     # weight: each block pays b / (votes at that block), so an interval in which the votes changed
     # is owed on the block-weighted average of 1 / votes, not 1 / the average of votes (cams: a 411k
     # joiner a third into a day read that day at 100.9% instead of 98.5%). v_runs[j + 1] is owed
     # for interval j.
     events = []                                      # (ts, change in votes from then on)
+    events += all_moves                              # a voter's balance moved at ts
     for w, (ts, vs) in votes.items():
         if "+" + pk in vs and w in voters:
-            events.append((ts, voters[w]))           # joined at ts
+            events.append((ts, join_amount[w]))      # joined at ts
         elif "-" + pk in vs and w in left_bal:
             events.append((ts, -left_bal[w]))        # left at ts
     events.sort()
@@ -909,9 +958,24 @@ def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=
         cuts = [a] + [ts for ts, _ in events if a < ts < b] + [b]
         inv = sum((t1 - t0) / max(votes_at(t0), 1) for t0, t1 in zip(cuts, cuts[1:])) / max(1, b - a)
         v_runs.append(max(int(1 / inv), 1) if inv > 0 else int(delegate["votes"]))
-    res = analyze(delegate, voters, win, brun, forged, now, payer=payer, side=dict(side),
+    # voters whose balance moved: their weight in each interval, and over the window (time-weighted)
+    w_runs, w_voters = {}, dict(voters)
+    for w, ms in moved.items():
+        def bal(t, w=w, ms=ms):
+            return voters[w] - sum(d for ts, d in ms if ts > t)
+        ws = []
+        for a, b in zip(run_ts, run_ts[1:]):
+            a, b = a - shift, b - shift
+            cuts = [a] + sorted(ts for ts, _ in ms if a < ts < b) + [b]
+            ws.append(sum(bal(x) * (y - x) for x, y in zip(cuts, cuts[1:])) / max(1, b - a))
+        w_runs[w] = ws
+        w_voters[w] = max(0, int(sum(ws) / len(ws))) if ws else voters[w]
+    res = analyze(delegate, w_voters, win, brun, forged, now, payer=payer, side=dict(side),
                   transfers_only=transfers_only, v_window=v_win,
-                  joined={ch["voter"] for ch in changes if "joined" in ch}, v_runs=v_runs)
+                  joined={ch["voter"] for ch in changes if "joined" in ch}, v_runs=v_runs, w_runs=w_runs)
+    for w, ms in moved.items():
+        net = sum(d for _, d in ms) / SATOSHI
+        changes.append({"voter": w, "moved": round(net, 2), "ark": voters[w] / SATOSHI})
     res["vote_changes"] = changes
     res["votes_window"] = v_win / SATOSHI
     return res
