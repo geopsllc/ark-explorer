@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import Header from "./components/Header.svelte";
   import Delegates from "./pages/Delegates.svelte";
+  import Shares from "./pages/Shares.svelte";
   import Blocks from "./pages/Blocks.svelte";
   import BlockPage from "./pages/Block.svelte";
   import Transactions from "./pages/Transactions.svelte";
@@ -45,6 +46,8 @@
   {#key route.parts.join("/")}
     {#if page === "" || page === "validators" || page === "delegates"}
       <Delegates />
+    {:else if page === "shares"}
+      <Shares />
     {:else if page === "blocks"}
       <Blocks />
     {:else if page === "block" && route.parts[1]}

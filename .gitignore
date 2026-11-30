@@ -3,3 +3,5 @@ dist
 .DS_Store
 .claude
 .wrangler
+public/shares.json
+__pycache__

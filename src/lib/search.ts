@@ -5,6 +5,7 @@ import { knownByName } from "./known.svelte";
 /** Resolve a search string to a route, or null. */
 export async function search(input: string): Promise<string | null> {
   const q = input.trim();
+  if (q.toLowerCase() === "shares") return "#/shares";
   if (!q) return null;
   // 0x address (validators and wallets); a legacy ARK address (base58) opens its cold wallet
   if (/^0x[0-9a-fA-F]{40}$/.test(q)) return `#/wallet/${delegateByPk(q)?.address ?? q}`;

@@ -12,6 +12,14 @@
 #   MAINSAIL_CUSTOM_DOMAIN   domain to serve the explorer on (default: mainsail.geops.net; "none" to skip)
 #
 # Without the secrets (e.g. in a fork) the build still runs and the deploy steps are skipped.
+#
+# Reward-sharing data (hidden #/shares page): every 6 hours the Cloudflare Worker cron
+# ark-explorer-dispatch (tools/dispatch-worker on ark-mainnet) starts this workflow on this branch
+# by workflow_dispatch (GitHub only runs schedules on the default branch). It crawls the testnet
+# with tools/ark-share/analyzer.py (~210 requests, ~1 min) and deploys the result as /shares.json.
+# Pushes and pull requests reuse the live /shares.json instead of crawling, unless a push changes
+# tools/ark-share or this workflow. If a crawl fails or finds no sharing validator, the live file
+# is kept. Nothing is committed.
 name: Deploy (Mainsail testnet)
 
 on:
@@ -19,7 +27,7 @@ on:
     branches: [mainsail]
   pull_request:
     branches: [mainsail]
-  workflow_dispatch:
+  workflow_dispatch:   # every 6 hours from the dispatch Worker (ark-mainnet: tools/dispatch-worker)
 
 permissions:
   contents: read
@@ -37,11 +45,36 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # to tell whether a push changed the analyzer
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Reward-sharing data
+        timeout-minutes: 15
+        env:
+          FRESH: ${{ github.event_name == 'workflow_dispatch' }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # a push that changes the analyzer re-crawls, so the page never shows the old logic's output
+          if [ "$FRESH" != "true" ] && [ "${{ github.event_name }}" = "push" ] && [ -n "$BEFORE" ] &&
+             ! git diff --quiet "$BEFORE" HEAD -- tools/ark-share .github/workflows/deploy.yml 2>/dev/null; then
+            FRESH=true; echo "crawler or workflow changed: crawling"
+          fi
+          live="https://$CUSTOM_DOMAIN/shares.json"
+          [ "$CUSTOM_DOMAIN" = "none" ] && live="https://$PAGES_PROJECT.pages.dev/shares.json"
+          # Cloudflare answers a missing file with index.html (200), so only real share data counts
+          reuse() {
+            curl -sf --max-time 20 -o "$RUNNER_TEMP/live.json" "$live" &&
+              python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["delegates"]' "$RUNNER_TEMP/live.json" 2>/dev/null &&
+              mv "$RUNNER_TEMP/live.json" public/shares.json && echo "Reusing $live"
+          }
+          if [ "$FRESH" != "true" ] && reuse; then exit 0; fi
+          if python3 tools/ark-share/analyzer.py --page public/shares.json > /dev/null; then exit 0; fi
+          echo "::warning::Share crawl failed; keeping the live shares.json"
+          reuse || { rm -f public/shares.json; echo "::warning::No shares.json in this deploy"; }
       - run: npm run check
       - run: npm run build
       - uses: actions/upload-artifact@v4
