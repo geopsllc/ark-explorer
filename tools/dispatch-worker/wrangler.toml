@@ -1,4 +1,5 @@
-# Cloudflare Worker that starts the Deploy workflow every 6 hours (fresh reward-sharing crawl).
+# Cloudflare Worker that starts the Deploy workflow every 6 hours on each branch in REFS (fresh
+# reward-sharing crawl for ark.geops.net and mainsail.geops.net).
 # GitHub's own schedule is best-effort and almost never fired for this repo; a workflow_dispatch
 # always runs. Cron-only: no public URL, nothing to call from outside.
 #
@@ -16,4 +17,4 @@ crons = ["41 */6 * * *"]   # UTC: 00:41, 06:41, 12:41, 18:41
 [vars]
 REPO = "geopsllc/ark-explorer"
 WORKFLOW = "deploy.yml"
-REF = "ark-mainnet"
+REFS = "ark-mainnet,mainsail"   # one dispatch per branch (each runs its own deploy.yml)
