@@ -406,14 +406,36 @@ function latestBlockHeight(d: Delegate): number {
  * hours between two turns that were only a few turns apart.
  */
 function missStreak(d: Delegate): number[] {
+  if (!scan) return [];
   const pk = d.publicKey.toLowerCase();
-  const lastMissed = missed.lastMissed[pk];
-  if (!lastMissed || !scan) return [];
   const lastHeight = latestBlockHeight(d);
-  return scan.events
-    .filter((e) => e.pk === pk && e.height > lastHeight)
-    .map((e) => e.height + missesBelow(e.height) + e.k)
-    .sort((a, b) => a - b);
+  const out = missed.lastMissed[pk]
+    ? scan.events.filter((e) => e.pk === pk && e.height > lastHeight).map((e) => e.height + missesBelow(e.height) + e.k)
+    : [];
+  out.push(...liveMisses(pk, lastHeight, scan.hi));
+  return out.sort((a, b) => a - b);
+}
+
+/**
+ * The validator's missed turns in the live round that the scan does not have yet: the scan reads
+ * REST blocks, often a block (~9 s) behind RPC, while the round already shows the turn as missed
+ * once the next block arrives. Same positions as the scan's: the round's first turn is its first
+ * block number plus the misses below it, and every turn of the round after that is one more.
+ */
+function liveMisses(pk: string, lastHeight: number, scanHi: number): number[] {
+  const r = live.round;
+  if (!r || r.count === 0) return [];
+  const n = r.order.length;
+  const slots = Object.keys(r.forged).map(Number).sort((a, b) => a - b);
+  const base = r.startHeight + missesBelow(r.startHeight) - r.firstSlot;
+  const out: number[] = [];
+  for (let s = r.firstSlot; s < r.tipSlot; s++) {
+    if (r.forged[s] || r.skipped[s] || r.order[s % n].toLowerCase() !== pk) continue;
+    // the block number this turn was deciding: the next block made after it
+    const h = r.forged[slots.find((x) => x > s)!].height;
+    if (h > scanHi && h > lastHeight) out.push(base + s);
+  }
+  return out;
 }
 
 /** Missed turns in a row, since the last block. */
