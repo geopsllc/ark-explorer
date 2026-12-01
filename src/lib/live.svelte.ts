@@ -24,7 +24,7 @@
 import { ApiError, get, RateLimitError, rpc } from "./api";
 import { STORE } from "./site";
 import { chain, initChain, roundArrivalMs, roundGraceMs, roundOf, roundOrder, roundStart } from "./chain";
-import { checksum, mapBlock, mapTx } from "./ms";
+import { checksum, CONSENSUS, mapBlock, mapTx } from "./ms";
 import { addBlock, buildRound, cloneRound, inferRound, type RoundBlock, type RoundInfo } from "./roundview";
 import { load, remove, save } from "./storage";
 import { inBlock } from "./txinfo";
@@ -197,9 +197,21 @@ function showRound() {
   for (let h = r.startHeight + r.count; r.count < chain.activeDelegates && roundOf(h) === r.number; h++) {
     const hd = heads.get(h);
     if (!hd) break;
-    addBlock(r, { height: h, id: hd.hash, proposer: hd.proposer, round: inferRound(r, hd.proposer) });
+    addBlock(r, { height: h, id: hd.hash, proposer: hd.proposer, round: firstRound(r, hd.proposer) });
   }
   live.round = r;
+}
+
+/**
+ * Consensus round of a provisional block. inferRound anchors on the round's earlier blocks; for
+ * the round's first block a predicted order (see predictRound) anchors it instead, so a missed
+ * first turn shows. A predicted rotation can be off by a re-proposal at the previous round's
+ * end, so only a few turns of misses are believed; the REST block has the exact round anyway.
+ */
+function firstRound(r: RoundInfo, proposer: string): number {
+  if (r.count > 0 || predicted !== r.number) return inferRound(r, proposer);
+  const k = r.order.findIndex((a) => a.toLowerCase() === proposer.toLowerCase());
+  return k >= 0 && k <= 6 ? k : 0;
 }
 
 /** Make `live.round` describe the round of the next block (after the head). */
@@ -225,14 +237,91 @@ async function syncRound(): Promise<void> {
       // blocks that arrived meanwhile
       for (const b of [...live.blocks].reverse()) if (b.height === r.startHeight + r.count && roundOf(b.height) === next) addBlock(r, toRoundBlock(b));
       if (!restRound || restRound.number <= next) restRound = r;
+      recordRawOrder(next);
     } catch {
-      /* the next round's order is not out yet: keep showing the last one */
+      // the next round's order is not out yet (REST has it ~1 block later): work it out from the
+      // consensus contract, else keep showing the last round
+      if (await predictRound(next).catch(() => false)) return;
     } finally {
       roundLoading = null;
     }
     showRound();
   })();
   return roundLoading;
+}
+
+// ---------- the next round's order before REST has it ----------
+// Mainsail draws each round's validators in the consensus contract (shuffled with prevrandao, so
+// it cannot be computed) when the previous round's last block is committed; the proposer of turn
+// s is list[(totalRound + s) % 53]. REST publishes the round only once it has that last block,
+// which is one block (or a missed turn, ~17 s) after RPC shows it, so the new round's first turns
+// had no countdown, Now or Late. JSON-RPC eth_call answers from the latest state only (block tags
+// are ignored), so the running round's list is read while it runs, and the next one right after
+// its last block shows up.
+const GET_ROUND_VALIDATORS = "0xa250eaf1"; // ConsensusV1.getRoundValidators()
+const rawOrders = new Map<number, string[]>();
+const rawPending = new Set<number>();
+/** round whose order is predicted (until REST's replaces it) */
+let predicted = 0;
+
+/** getRoundValidators() -> addresses (each element is a tuple that starts with the address) */
+async function contractOrder(): Promise<string[]> {
+  const hex: string = await rpc("eth_call", [{ to: CONSENSUS, data: GET_ROUND_VALIDATORS }, "latest"], "background");
+  const d = hex.replace(/^0x/, "");
+  const word = (i: number) => Number.parseInt(d.slice(i * 64, (i + 1) * 64), 16);
+  const base = word(0) / 32;
+  const n = word(base);
+  const out: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const at = base + 1 + word(base + 1 + i) / 32;
+    out.push("0x" + d.slice(at * 64 + 24, (at + 1) * 64).toLowerCase());
+  }
+  return out;
+}
+
+/** Read the running round's contract list (needed to know where its rotation started). */
+function recordRawOrder(round: number) {
+  const lastHeight = roundStart(round + 1) - 1;
+  // RPC nodes run up to a block apart: stay clear of the round's last block
+  if (rawOrders.has(round) || rawPending.has(round) || (live.head?.height ?? 0) > lastHeight - 3) return;
+  rawPending.add(round);
+  contractOrder()
+    .then((list) => {
+      if (list.length === chain.activeDelegates) rawOrders.set(round, list);
+      for (const k of rawOrders.keys()) if (k < round - 2) rawOrders.delete(k);
+    })
+    .catch(() => {})
+    .finally(() => rawPending.delete(round));
+}
+
+/**
+ * Round `next` from the contract, rotated to the turn its first block will be proposed on: the
+ * previous round's rotation (where its turn 0 sits in its contract list) plus the turns it used
+ * (blocks, misses and re-proposals: totalRound grows by the same). The first block re-anchors the
+ * rotation, and REST's order replaces this once it is out.
+ */
+async function predictRound(next: number): Promise<boolean> {
+  const n = chain.activeDelegates;
+  const prev = live.round;
+  const prevRaw = rawOrders.get(next - 1);
+  if (!prev || prev.number !== next - 1 || prev.count < n || !prevRaw) return false;
+  const t0 = prevRaw.indexOf(prev.order[0].toLowerCase());
+  if (t0 < 0) return false;
+  let raw = rawOrders.get(next);
+  for (let tries = 0; !raw && tries < 5; tries++) {
+    const list = await contractOrder();
+    // a node a block behind still has the previous round's list
+    if (list.length === n && list.some((a, i) => a !== prevRaw[i])) raw = list;
+    else await new Promise((r) => setTimeout(r, 1000));
+  }
+  if (!raw || (restRound && restRound.number >= next)) return false;
+  rawOrders.set(next, raw);
+  const t = (t0 + prev.nextSlot) % n;
+  const order = raw.map((_, i) => checksum(raw![(t + i) % n]));
+  restRound = buildRound(next, roundStart(next), order, []);
+  predicted = next;
+  showRound();
+  return true;
 }
 
 // ---------- initial load / resync ----------
