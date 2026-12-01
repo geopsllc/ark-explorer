@@ -40,11 +40,18 @@
   const roundStatusOf = (address: string) => roundStatus.get(address.toLowerCase());
   /** Forging View: one row per slot; grows by one row per missed slot */
   const slotRows = $derived(live.round ? roundSlots(live.round, tipSlot, curSlot, n) : []);
-  const forgingNow = $derived(live.round ? byPk.get(forgerOf(live.round, curSlot, tipSlot, n)?.toLowerCase() ?? "") : undefined);
-  const nextUp = $derived(live.round ? byPk.get(forgerOf(live.round, curSlot + 1, tipSlot, n)?.toLowerCase() ?? "") : undefined);
+  /** before the next block is due, the proposer of the latest block still counts as forging now (as on mainnet) */
+  const forgingNow = $derived(
+    !live.round ? undefined
+    : curSlot < live.round.nextSlot && live.head?.proposer ? byPk.get(live.head.proposer.toLowerCase())
+    : byPk.get(forgerOf(live.round, curSlot, tipSlot, n)?.toLowerCase() ?? ""),
+  );
+  /** the turn after the one shown as forging now (a fractional curSlot: after the running one) */
+  const nextSlot = $derived(Math.ceil(curSlot) + 1);
+  const nextUp = $derived(live.round ? byPk.get(forgerOf(live.round, nextSlot, tipSlot, n)?.toLowerCase() ?? "") : undefined);
   /** the slot after this one starts a new round (if the blocks in flight arrive) */
-  const nextIsNewRound = $derived(!!live.round && curSlot + 1 > roundEnd);
-  const slotLeft = $derived(slotStartMs(curSlot + 1) - live.now);
+  const nextIsNewRound = $derived(!!live.round && nextSlot > roundEnd);
+  const slotLeft = $derived(slotStartMs(nextSlot) - live.now);
   /** no block for 2 minutes (~10 missed turns in a row): the chain has stopped, countdowns mean nothing */
   const stalled = $derived(!!live.head && live.now - live.head.ms > 120_000);
 

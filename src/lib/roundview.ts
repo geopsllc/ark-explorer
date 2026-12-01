@@ -121,7 +121,7 @@ function turnStatus(r: RoundInfo, s: number, tipSlot: number, curSlot: number, t
   if (s < tipSlot) return { kind: "missed", misses: 1 }; // a later block exists: the turn passed without one
   if (s === curSlot) return { kind: "forging", turn };
   if (s < curSlot) return { kind: "late", turn };
-  return { kind: "pending", slot: s, next: s === curSlot + 1, turn };
+  return { kind: "pending", slot: s, next: s === Math.floor(curSlot) + 1, turn };
 }
 
 /**
@@ -169,7 +169,8 @@ export function validatorStatus(r: RoundInfo, tipSlot: number, curSlot: number, 
 
 /** Proposer of turn `slot`, if it certainly belongs to the round (otherwise the next round's order decides). */
 export function forgerOf(r: RoundInfo, slot: number, tipSlot: number, n: number): string | undefined {
-  return slot <= roundEndSlot(r, tipSlot, n) ? r.order[slot % n] : undefined;
+  slot = Math.ceil(slot); // a fractional current turn (see live.currentSlot): the running turn
+  return slot <= roundEndSlot(r, tipSlot, n) ? r.order[mod(slot, n)] : undefined;
 }
 
 /**

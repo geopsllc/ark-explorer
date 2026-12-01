@@ -533,18 +533,41 @@ function roundInProgress(now: number): number {
   return r;
 }
 
-/** The turn being proposed now (see roundview.ts), and when later turns are expected. */
-export function currentSlot(now: number): number {
-  return (live.round?.nextSlot ?? 0) + roundInProgress(now);
+/**
+ * A turn shows as "Now" from shortly after its block is due, not from the moment the previous
+ * block arrived: blocks are timestamped exactly blockTime (8 s) apart and RPC nodes show them
+ * 1.2-3 s after their timestamp, so "Now" lasts about a second before the block pops up, as on
+ * ARK Core mainnet. Until then the turn counts down like any other.
+ */
+const DUE_DELAY_MS = 800;
+
+/**
+ * The turn whose consensus round is running now (see roundview.ts), and whether its block is due
+ * yet. `round` is the consensus round of the next block number (0 = no miss so far).
+ */
+export function currentTurn(now: number): { slot: number; round: number; due: boolean } {
+  const r = roundInProgress(now);
+  const slot = (live.round?.nextSlot ?? 0) + r;
+  return { slot, round: r, due: !!live.head && now - headMs() >= roundArrivalMs(r) + DUE_DELAY_MS };
 }
 
-/** Expected time (ms, corrected clock) turn `slot` starts, assuming every turn before it succeeds. */
+/**
+ * The turn the views treat as current: the running turn once its block is due. Before that, the
+ * last forged turn while the first proposer is still within blockTime (round 0), or halfway
+ * before the running turn after misses, so the timed-out turn reads "late" and the running one
+ * still counts down (roundview's turnStatus accepts the fraction).
+ */
+export function currentSlot(now: number): number {
+  const t = currentTurn(now);
+  return t.due ? t.slot : t.round ? t.slot - 0.5 : t.slot - 1;
+}
+
+/** Expected time (ms, corrected clock) turn `slot` is due, assuming every turn before it succeeds. */
 export function slotStartMs(slot: number, now: number): number {
   const tipMs = headMs();
-  const r = roundInProgress(now);
-  const cur = (live.round?.nextSlot ?? 0) + r;
-  if (slot <= cur) return tipMs + (r ? roundArrivalMs(r - 1) : 0);
-  return tipMs + roundArrivalMs(r) + (slot - cur - 1) * chain.blocktime * 1000;
+  const { slot: cur, round: r } = currentTurn(now);
+  if (slot < cur) return tipMs + (r ? roundArrivalMs(r - 1) : 0) + DUE_DELAY_MS;
+  return tipMs + roundArrivalMs(r) + (slot - cur) * chain.blocktime * 1000 + DUE_DELAY_MS;
 }
 
 export { chain };
