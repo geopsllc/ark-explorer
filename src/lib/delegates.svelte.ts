@@ -411,11 +411,21 @@ export async function startMissedScan() {
   }
 }
 
+/**
+ * Slot of the delegate's newest block: its block in the live round counts as soon as it is on
+ * screen, so the health dot turns green with the block, whatever path delivered it.
+ */
+function lastForgedSlot(d: Delegate): number {
+  let s = d.blocks.last ? slotOf(d.blocks.last.timestamp.epoch) : 0;
+  for (const [slot, f] of Object.entries(live.round?.forged ?? {})) if (f.publicKey === d.publicKey && Number(slot) > s) s = Number(slot);
+  return s;
+}
+
 /** Missed turns since the delegate's last forged block (its current streak), oldest first. */
 function missStreak(d: Delegate): number[] {
   const lastMissed = missed.lastMissed[d.publicKey];
   if (!lastMissed || !scan) return [];
-  const lastForged = d.blocks.last ? slotOf(d.blocks.last.timestamp.epoch) : 0;
+  const lastForged = lastForgedSlot(d);
   if (lastMissed < lastForged) return [];
   return scan.events.filter((e) => e.pk === d.publicKey && e.slot > lastForged).map((e) => e.slot).sort((a, b) => a - b);
 }
