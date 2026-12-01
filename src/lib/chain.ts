@@ -31,18 +31,18 @@ export const roundOf = (height: number) => Math.floor((height - chain.genesis - 
 export const roundStart = (round: number) => chain.genesis + 1 + (round - 1) * chain.activeDelegates;
 
 /**
- * When a block proposed in consensus round r shows up, measured from the previous block's
- * timestamp (testnet, Nov 2026: round 0 ~8 s, 1 ~18 s, 2 ~32 s, 3 ~50 s, 4 ~70 s; the node waits
- * blockTime, then each round's propose / prevote / precommit timeouts grow by 2 s).
+ * When a block proposed in consensus round r is timestamped, measured from the previous block's
+ * timestamp (testnet, 6,000 blocks, Dec 2026: round 0 8.00 s always, round 1 16.6 s, round 2
+ * 29.2 s, round 3 45.8 s, each within ~0.2 s; rare outliers a few seconds later). Every extra
+ * round takes 4 s longer than the one before: +8.6, +12.6, +16.6 s.
  */
-export const roundArrivalMs = (r: number) => 8000 + 10_000 * r + 2000 * r * Math.max(0, r - 1);
+export const roundArrivalMs = (r: number) => 8000 + 8600 * r + 2000 * r * Math.max(0, r - 1);
 /**
- * How long after roundArrivalMs(r) a block of round r can still come (p90 − median, measured:
- * round 0 is always exactly 8 s, round 1 ±2 s, round 2 ±2.5 s, round 3+ ±4 s), plus 1-3.5 s for
- * the tip watcher to see it (RPC nodes have it 1-1.4 s after its timestamp, a lagging one up to ~3 s).
- * Until then the turn is "proposing", not yet passed.
+ * How long after roundArrivalMs(r) a block of round r can still show up before the turn counts as
+ * passed: RPC nodes show a block 1.2-3 s after its timestamp (a lagging one up to ~3.5 s), plus a
+ * little for the rare later block in rounds 1+. Until then the turn is "proposing", not yet passed.
  */
-export const roundGraceMs = (r: number) => (r === 0 ? 3500 : Math.min(6000, 3000 + 700 * r));
+export const roundGraceMs = (r: number) => (r === 0 ? 3500 : 4000);
 
 let initing: Promise<void> | null = null;
 /** Read the genesis height (cached: it never changes). */
