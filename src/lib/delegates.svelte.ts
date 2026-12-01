@@ -424,10 +424,30 @@ function lastForgedSlot(d: Delegate): number {
 /** Missed turns since the delegate's last forged block (its current streak), oldest first. */
 function missStreak(d: Delegate): number[] {
   const lastMissed = missed.lastMissed[d.publicKey];
-  if (!lastMissed || !scan) return [];
+  if (!scan) return [];
   const lastForged = lastForgedSlot(d);
-  if (lastMissed < lastForged) return [];
-  return scan.events.filter((e) => e.pk === d.publicKey && e.slot > lastForged).map((e) => e.slot).sort((a, b) => a - b);
+  const out = lastMissed && lastMissed > lastForged
+    ? scan.events.filter((e) => e.pk === d.publicKey && e.slot > lastForged).map((e) => e.slot)
+    : [];
+  out.push(...liveMisses(d.publicKey, lastForged, scan.hiSlot));
+  return out.sort((a, b) => a - b);
+}
+
+/**
+ * The delegate's missed slots in the live round that the scan does not have yet (it may still be
+ * fetching a new round's forging order): the round shows a slot as missed as soon as a later block
+ * is on screen, and the dot follows at once.
+ */
+function liveMisses(pk: string, lastForged: number, scanHiSlot: number): number[] {
+  const r = live.round;
+  if (!r || r.count === 0) return [];
+  const n = chain.activeDelegates;
+  const tip = Math.max(...Object.keys(r.forged).map(Number));
+  const out: number[] = [];
+  for (let s = Math.max(r.firstSlot, scanHiSlot + 1, lastForged + 1); s < tip; s++) {
+    if (!r.forged[s] && r.order[s % n] === pk) out.push(s);
+  }
+  return out;
 }
 
 /** Missed turns in a row, since the last forged block. */
