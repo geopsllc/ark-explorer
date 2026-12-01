@@ -388,6 +388,18 @@ export async function startMissedScan() {
 }
 
 /**
+ * Height of the validator's newest block: its block in the live round counts as soon as it shows
+ * up (RPC, ~1 s), not only once REST has it and `blocks.last` moves (often a block later), so the
+ * health dot turns green the moment the block arrives.
+ */
+function latestBlockHeight(d: Delegate): number {
+  let h = d.blocks.last?.height ?? 0;
+  const pk = d.publicKey.toLowerCase();
+  for (const f of Object.values(live.round?.forged ?? {})) if (f.height > h && f.publicKey.toLowerCase() === pk) h = f.height;
+  return h;
+}
+
+/**
  * Missed turns since the validator's last block (its current streak), oldest first, as positions
  * in proposal turns: every block number takes one turn plus one per miss before it, so the turn
  * of miss k at height h is h + (misses below h) + k. Turns, not time: a stalled chain can put
@@ -397,7 +409,7 @@ function missStreak(d: Delegate): number[] {
   const pk = d.publicKey.toLowerCase();
   const lastMissed = missed.lastMissed[pk];
   if (!lastMissed || !scan) return [];
-  const lastHeight = d.blocks.last?.height ?? 0;
+  const lastHeight = latestBlockHeight(d);
   return scan.events
     .filter((e) => e.pk === pk && e.height > lastHeight)
     .map((e) => e.height + missesBelow(e.height) + e.k)
