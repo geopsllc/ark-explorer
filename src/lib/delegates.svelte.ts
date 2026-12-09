@@ -92,8 +92,31 @@ function persist() {
 
 async function loadPage(page: number, priority: "interactive" | "background"): Promise<number> {
   const body = await get(`/validators?page=${page}&limit=100`, priority);
-  merge((body.data as any[]).map(mapValidator));
+  const rows = (body.data as any[]).map(mapValidator);
+  merge(rows);
+  if (page === 1 && rows.length) dropOutdatedRanks(rows, priority);
   return body.meta?.pageCount ?? 1;
+}
+
+/**
+ * The top page names every validator ranked 1..100 right now. Anyone else still holding a rank in
+ * that range here has dropped out of it since: their row is out of date, so it is fetched again
+ * (and shown without a rank meanwhile, instead of sharing a rank with the validator now holding it).
+ */
+function dropOutdatedRanks(rows: Delegate[], priority: "interactive" | "background") {
+  const fresh = new Set(rows.map((r) => r.publicKey.toLowerCase()));
+  const maxRank = Math.max(...rows.map((r) => r.rank || 0));
+  const outdated = dir.list.filter((d) => d.rank && d.rank <= maxRank && !fresh.has(d.publicKey.toLowerCase()));
+  if (!outdated.length) return;
+  for (const d of outdated) d.rank = 0;
+  merge([]);
+  for (const d of outdated)
+    get(`/validators/${d.address}`, priority)
+      .then((b) => {
+        merge([mapValidator(b.data)]);
+        persist();
+      })
+      .catch(() => {});
 }
 
 let fullLoad: Promise<void> | null = null;
