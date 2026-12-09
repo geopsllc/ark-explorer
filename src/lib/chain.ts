@@ -45,6 +45,36 @@ function shuffle(publicKeys: string[], round: number): string[] {
 }
 
 const orderCache = new Map<number, Promise<string[]>>();
+/** Orders already in hand (memory or localStorage), without a request. */
+const known = new Map<number, string[]>();
+/** Vote-sorted delegate lists of recently fetched rounds: the base for `guessOrder`. */
+const lists = new Map<number, string[]>();
+
+export function knownOrder(round: number): string[] | undefined {
+  if (known.has(round)) return known.get(round);
+  const stored = load<Record<string, string[]>>(`${STORE}:orders`)?.[round];
+  if (stored) known.set(round, stored);
+  return stored;
+}
+
+/** Fewest of the round's own blocks a guessed order must match before it is trusted. */
+const GUESS_MIN_SEEN = 40;
+
+/**
+ * The order of `round` without a request: a nearby round's delegate list, shuffled with this
+ * round's seed. Votes and the active set rarely change between rounds, and the guess is only used
+ * when every one of the round's blocks seen so far (`seen`: slot % 51 -> generator, at least 40 of
+ * the 51) sits where it puts them. A changed ranking or set moves positions, so it shows there and
+ * the caller asks the API instead.
+ */
+export function guessOrder(round: number, seen: Map<number, string>): string[] | null {
+  if (seen.size < GUESS_MIN_SEEN || !lists.size) return null;
+  let base = 0;
+  for (const r of lists.keys()) if (!base || Math.abs(r - round) < Math.abs(base - round)) base = r;
+  const order = shuffle(lists.get(base)!, round);
+  for (const [i, pk] of seen) if (order[i] !== pk) return null;
+  return order;
+}
 
 /**
  * Forging order of `round`: index i forges the slots where slot % activeDelegates === i.
@@ -68,7 +98,12 @@ export function roundOrder(round: number, priority: Priority = "interactive"): P
       if (v !== 0n) return v > 0n ? 1 : -1;
       return a.publicKey < b.publicKey ? -1 : a.publicKey > b.publicKey ? 1 : 0;
     });
-    const order = shuffle(list.map((x) => x.publicKey), round);
+    const sorted = list.map((x) => x.publicKey);
+    lists.delete(round);
+    lists.set(round, sorted);
+    if (lists.size > 8) lists.delete(lists.keys().next().value!); // oldest fetched first
+    const order = shuffle(sorted, round);
+    known.set(round, order);
     const all = load<Record<string, string[]>>(storeKey) ?? {};
     all[round] = order;
     const keys = Object.keys(all).map(Number).sort((a, b) => b - a);

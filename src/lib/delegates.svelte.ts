@@ -16,7 +16,7 @@
  */
 import { get } from "./api";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
-import { chain, roundOf, roundOrder, slotAt, slotOf } from "./chain";
+import { chain, guessOrder, knownOrder, roundOf, roundOrder, slotAt, slotOf } from "./chain";
 import { healthFromStreak } from "./roundview";
 import { live, nowMs, onNewBlocks } from "./live.svelte";
 import { load, save } from "./storage";
@@ -87,8 +87,31 @@ function persist() {
 
 async function loadPage(page: number, priority: "interactive" | "background"): Promise<number> {
   const body = await get(`/delegates?page=${page}&limit=100&orderBy=rank:asc`, priority);
-  merge(body.data as Delegate[]);
+  const rows = body.data as Delegate[];
+  merge(rows);
+  if (page === 1 && rows.length) dropOutdatedRanks(rows, priority);
   return body.meta?.pageCount ?? 1;
+}
+
+/**
+ * The top page names every delegate ranked 1..100 right now. Anyone else still holding a rank in
+ * that range here has dropped out of it since: their row is out of date, so it is fetched again
+ * (and shown without a rank meanwhile, instead of sharing a rank with the delegate now holding it).
+ */
+function dropOutdatedRanks(rows: Delegate[], priority: "interactive" | "background") {
+  const fresh = new Set(rows.map((r) => r.publicKey));
+  const maxRank = Math.max(...rows.map((r) => r.rank || 0));
+  const outdated = dir.list.filter((d) => d.rank && d.rank <= maxRank && !fresh.has(d.publicKey));
+  if (!outdated.length) return;
+  for (const d of outdated) d.rank = 0;
+  merge([]);
+  for (const d of outdated)
+    get(`/delegates/${d.publicKey}`, priority)
+      .then((b) => {
+        merge([b.data as Delegate]);
+        persist();
+      })
+      .catch(() => {});
 }
 
 let fullLoad: Promise<void> | null = null;
@@ -229,9 +252,38 @@ const MAX_GAP = 51;
 
 const windowSlots = () => Math.round((MISSED_WINDOW_HOURS * 3600) / chain.blocktime);
 
-async function gapEvents(a: { height: number; slot: number }, b: { height: number; slot: number }): Promise<MissedEvent[]> {
+type Point = { height: number; slot: number; pk?: string };
+
+/** Where each recent round's scanned blocks sit (slot % 51 -> generator), for `guessOrder`. */
+const roundSeen = new Map<number, Map<number, string>>();
+const orderStats = { known: 0, guessed: 0, fetched: 0 };
+
+function noteSeen(points: Point[]) {
+  for (const p of points) {
+    if (!p.pk) continue;
+    const r = roundOf(p.height);
+    let m = roundSeen.get(r);
+    if (!m) {
+      roundSeen.set(r, (m = new Map()));
+      if (roundSeen.size > 12) roundSeen.delete(roundSeen.keys().next().value!);
+    }
+    m.set(p.slot % chain.activeDelegates, p.pk);
+  }
+}
+
+/** A round's order: in hand, else worked out from its own blocks, else from the API. */
+async function orderFor(round: number): Promise<string[]> {
+  const k = knownOrder(round);
+  if (k) return orderStats.known++, k;
+  const g = guessOrder(round, roundSeen.get(round) ?? new Map());
+  if (g) return orderStats.guessed++, g;
+  orderStats.fetched++;
+  return roundOrder(round, "bulk");
+}
+
+async function gapEvents(a: Point, b: Point): Promise<MissedEvent[]> {
   if (b.slot - a.slot <= 1) return [];
-  const order = await roundOrder(roundOf(b.height), "bulk");
+  const order = await orderFor(roundOf(b.height));
   const out: MissedEvent[] = [];
   // the missing block would have had b's height, so b's round order decides who missed (Core uses the
   // round state at that height too, which is the next round right after a round's last block)
@@ -241,7 +293,8 @@ async function gapEvents(a: { height: number; slot: number }, b: { height: numbe
   return out;
 }
 
-async function eventsIn(blocks: { height: number; slot: number }[]): Promise<MissedEvent[]> {
+async function eventsIn(blocks: Point[]): Promise<MissedEvent[]> {
+  noteSeen(blocks);
   const out: MissedEvent[] = [];
   for (let i = 1; i < blocks.length; i++) {
     if (blocks[i].height === blocks[i - 1].height + 1) out.push(...(await gapEvents(blocks[i - 1], blocks[i])));
@@ -270,7 +323,7 @@ function recount() {
   save(scanKey(), scan);
 }
 
-const toPoint = (b: Block) => ({ height: b.height, slot: slotOf(b.timestamp.epoch) });
+const toPoint = (b: Block): Point => ({ height: b.height, slot: slotOf(b.timestamp.epoch), pk: b.generator.publicKey });
 
 async function rangeAsc(from: number, to: number, priority: "bulk" | "background" = "bulk") {
   const body = await get(`/blocks?height.from=${from}&height.to=${to}&orderBy=height:asc&limit=100`, priority);
@@ -295,7 +348,7 @@ async function freshScan(): Promise<boolean> {
 }
 
 /** Append blocks above scan.hi, if they continue it without a gap. */
-async function extend(points: { height: number; slot: number }[]): Promise<boolean> {
+async function extend(points: Point[]): Promise<boolean> {
   if (!scan) return false;
   const pts = points.filter((p) => p.height > scan!.hi);
   if (!pts.length) return true;
@@ -401,6 +454,7 @@ export async function startMissedScan() {
   // dev only (stripped from builds): leave the scan N blocks behind, like a resync that announced
   // nothing, to test that it recovers on its own
   if (import.meta.env.DEV) {
+    (window as any).__orderStats = orderStats;
     (window as any).__rewindMissedScan = (n: number) =>
       enqueue(async () => {
         if (!scan) return;

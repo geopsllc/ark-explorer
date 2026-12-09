@@ -19,8 +19,9 @@
  *   network errors after 0.5 s and 1.5 s, 4xx never.
  * - live (block poller): 3 s timeout, no retries: the next poll is at most ~0.5 s away.
  * - background (directory, voter counts): 8 s timeout, no retries; paused when the budget runs low.
- * - bulk (the 24 h missed-block scan, ~108 requests): like background but with a smaller share, so a
- *   first visit's scan cannot hold up the voter counts and directory pages on screen.
+ * - bulk (the 24 h missed-block scan, ~108 requests plus a few round orders): like background but with
+ *   a slightly smaller share. It still has to fit next to the ~100-request burst of voter counts and
+ *   directory pages on a first visit, or it stalls for a whole minute.
  */
 import { PRIMARY_API, REQUEST_BUDGET } from "./site";
 
@@ -46,7 +47,7 @@ const RETRY: Record<Priority, { server: number[]; network: number[] }> = {
   bulk: { server: [], network: [] },
 };
 /** Share of the per-minute budget each priority may use (the rest stays free for higher ones). */
-const SHARE: Record<Priority, number> = { interactive: 1, live: 0.9, background: 0.75, bulk: 0.35 };
+const SHARE: Record<Priority, number> = { interactive: 1, live: 0.9, background: 0.8, bulk: 0.7 };
 /** Longest wait for budget that is absorbed silently instead of reported. */
 const MAX_SILENT_WAIT_MS = 3000;
 const WINDOW_MS = 60_000;
