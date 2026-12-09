@@ -229,7 +229,7 @@
                 <td class="num faint right">{d.rank}</td>
                 <td>
                   <span class="name">
-                    <span class="chev" aria-hidden="true">{open === d.address ? "▾" : "▸"}</span>
+                    <svg class="chev" class:open={open === d.address} viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2 L6.5 5 L3.5 8" /></svg>
                     <a class="trunc" href="#/wallet/{d.address}" onclick={(e) => e.stopPropagation()}>{d.username}</a>
                     {#if isDark(d)}<span class="pill red" title="Was sharing, no payout for {ago(lastOf(d), now)}">Gone dark</span>
                     {:else if d.status === "irregular"}<span class="pill warn" title="Payouts don't follow vote weight consistently">Irregular</span>{/if}
@@ -376,11 +376,24 @@
       padding-right: 8px;
     }
   }
+  /* expand arrow: right when closed, down when open (the ▸/▾ glyphs drew as dots in this font) */
   .chev {
-    color: var(--faint);
-    font-size: 13px;
-    line-height: 1;
+    flex: none;
     width: 12px;
+    height: 12px;
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: transform 0.15s;
+  }
+  .chev.open {
+    transform: rotate(90deg);
+  }
+  tr.row:hover .chev,
+  .chev.open {
+    stroke: var(--accent, #73bfff);
   }
   .share {
     font-weight: 600;
