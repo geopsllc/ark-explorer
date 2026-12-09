@@ -950,6 +950,18 @@ def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None
             return min(amt, est * due)
         return amt * to_voters[a] / paid[a]
 
+    # voters' part of each payout / what it was owed for. A payout with nothing forged for it is
+    # the rest of the previous one's period paid in parts (method 13: hash split a day 256 + 165
+    # ARK), so it is added to that one instead of showing on its own.
+    per_run_effective = []
+    for j, (r, pr) in enumerate(zip(runs_window, forged["per_run"])):
+        got = sum(run_voter_part(j, a, amt) for a, amt in r["pays"].items() if a != addr and paid[a])
+        if pr["forged"]:
+            per_run_effective.append([got, pr["forged"]])
+        elif per_run_effective:
+            per_run_effective[-1][0] += got
+    per_run_effective = [round(100 * g / f, 1) for g, f in per_run_effective][-7:]
+
     res.update({
         "fees_kept": fee_basis,
         "share_pct": round_share(100 * est) if est is not None else None,
@@ -999,10 +1011,7 @@ def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None
         "transfers_only": transfers_only,
         "ratio_p10_p90": [round(100 * weighted_quantile(measured, q), 1) for q in (0.1, 0.9)]
                          if measured else None,
-        "per_run_effective_pct": [
-            round(100 * sum(run_voter_part(j, a, amt) for a, amt in r["pays"].items()
-                            if a != addr and paid[a]) / pr["forged"], 1) if pr["forged"] else None
-            for j, (r, pr) in enumerate(zip(runs_window, forged["per_run"]))][-7:],
+        "per_run_effective_pct": per_run_effective,
         "vendor": runs_window[-1]["txs"][0]["vendor"][:80],
     })
     res["status"], res["flags"] = classify(res, med_gap)
@@ -1180,6 +1189,19 @@ def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=
     res = analyze(delegate, w_voters, win, brun, forged, now, payer=payer, side=dict(side),
                   transfers_only=transfers_only, v_window=v_win,
                   joined=joined, v_runs=v_runs, w_runs=w_runs)
+    # former voters the last payout left out: the pool pays only wallets still voting at payout
+    # time, so the time since their last payout is kept (itsanametoo: a 432k voter that left 7 h
+    # before the daily payout got nothing for its last 17 h)
+    for w in [w for w in w_runs if w not in voters]:
+        ends = [e for _, e in spans.get(w, []) if e and t0 < e <= t1]
+        if not ends:
+            continue
+        e = max(ends)
+        j = next((j for j in range(len(win)) if run_ts[j] - shift < e <= run_ts[j + 1] - shift), None)
+        if j is not None and w_runs[w][j] > 0 and not win[j]["pays"].get(w):
+            h = (e - (run_ts[j] - shift)) / 3600
+            res["flags"].append(f"pays only current voters: {w} ({base[w] / SATOSHI:,.0f} TARK) left "
+                                f"and got nothing for its last {h:.0f} h of voting")
     for w, ms in moved.items():
         net = sum(d for _, d in ms) / SATOSHI
         changes.append({"voter": w, "moved": round(net, 2), "ark": voters[w] / SATOSHI})
