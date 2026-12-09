@@ -290,7 +290,7 @@
                       {/if}
                       {#if d.vendor}
                         <div class="k">Payout memo</div>
-                        <div class="muted trunc">{d.vendor}</div>
+                        <div class="muted memo">{d.vendor}</div>
                       {/if}
                     </div>
                   </td>
@@ -419,6 +419,9 @@
     display: flex;
     flex-wrap: wrap;
     gap: 4px 14px;
+  }
+  .memo {
+    overflow-wrap: anywhere;
   }
   .flags {
     margin: 0;
