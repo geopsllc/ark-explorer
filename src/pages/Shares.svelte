@@ -143,6 +143,8 @@
     if (h < 20) return `${Math.round(24 / h)}× a day`;
     return `every ${Math.round(h / 24)} days`;
   }
+  /** addresses inside a note become links (split keeps them at the odd positions) */
+  const ADDRESS = /(A[1-9A-HJ-NP-Za-km-z]{33})/;
   /** flags not already shown in their own row */
   const notes = (d: Row) => d.flags.filter((f) => !f.startsWith("payout delay"));
   const hours = (h: number) => (h < 48 ? `${Math.round(h)} h` : `${(h / 24).toFixed(1)} d`);
@@ -254,7 +256,9 @@
                       <div>
                         <span class="green">{d.effective}% voters</span> ·
                         <span>{d.operator}% operator</span> ·
-                        <span class="muted">{Math.max(0, d.kept).toFixed(1)}% kept or paid separately</span>
+                        <!-- negative: the pool pays out more than it forges (cams tops up ~0.8% a day) -->
+                        {#if d.kept <= -0.05}<span class="muted">paid out {(-d.kept).toFixed(1)}% more than forged</span>
+                        {:else}<span class="muted">{Math.max(0, d.kept).toFixed(1)}% kept or paid separately</span>{/if}
                       </div>
                       <div class="k">Payouts</div>
                       <div>
@@ -274,15 +278,15 @@
                       {/if}
                       {#if d.operators.length}
                         <div class="k">Operator addresses</div>
-                        <div class="ops">{#each d.operators as o}<span><Addr address={o.address} /> <span class="faint">{o.pct}%</span></span>{/each}</div>
+                        <div class="ops">{#each d.operators as o}<span><Addr address={o.address} full /> <span class="faint">{o.pct}%</span></span>{/each}</div>
                       {/if}
                       {#if d.payer}
                         <div class="k">Pays from</div>
-                        <div><Addr address={d.payer} /></div>
+                        <div><Addr address={d.payer} full /></div>
                       {/if}
                       {#if notes(d).length}
                         <div class="k">Notes</div>
-                        <div><ul class="flags">{#each notes(d) as f}<li>{f}</li>{/each}</ul></div>
+                        <div><ul class="flags">{#each notes(d) as f}<li>{#each f.split(ADDRESS) as part, i}{#if i % 2}<Addr address={part} full />{:else}{part}{/if}{/each}</li>{/each}</ul></div>
                       {/if}
                       {#if d.vendor}
                         <div class="k">Payout memo</div>

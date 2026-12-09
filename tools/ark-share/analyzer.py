@@ -857,32 +857,33 @@ def classify(res, med_gap):
                      + (" (or a lower rate for that voter)" if res["cap"]["single"] else ""))
     if res["minimum"]:
         m = res["minimum"]
-        at = f"~{m['ark']:g} ARK minimum: " if m.get("ark") else ""
-        flags.append(f"minimum weight: {at}{m['voters']} voters below {m['between_ark'][0]:g}-"
-                     f"{m['between_ark'][1]:g} ARK not paid ({m['pct_votes']}% of votes)")
+        lo, hi = m["between_ark"]
+        at = f" ~{m['ark']:g} ARK" if m.get("ark") else ""
+        flags.append(f"minimum weight{at}: {m['voters']} voters with {lo:g} ARK or less are not paid "
+                     f"({m['pct_votes']}% of votes); the smallest paid voter has {hi:g} ARK")
     for o in res["over_rate"]:
         fx = f", fixed {o['fixed_ark_per_run']:g} ARK/run" if o["fixed_ark_per_run"] else ""
-        flags.append(f"voter {o['address'][:8]}.. ({o['pct_votes']}% of votes) paid {o['rate']}%{fx}: "
+        flags.append(f"voter {o['address']} ({o['pct_votes']}% of votes) paid {o['rate']}%{fx}: "
                      f"the part above the share counts as operator")
     if res.get("fees_kept"):
         flags.append("shares block rewards only (keeps the fees)")
     if res.get("own_votes"):
         ov = res["own_votes"]
         flags.append(f"operator's own votes: {len(ov['voters'])} voter(s) with {ov['pct_votes']}% of votes, "
-                     f"paid to {ov['to'][0][:8]}.. with the operator cut and left out of the voters' split")
+                     f"paid to {ov['to'][0]} with the operator cut and left out of the voters' split")
     for rd in res["redirects"]:
         extra = f" + {rd['with_operator_cut_pct']}% operator cut" if rd["with_operator_cut_pct"] else ""
         part = (f" ({rd['partial']} also get a token amount at their own address: redirect or "
                 f"operator-owned votes)") if rd["partial"] else ""
         flags.append(f"redirect: {len(rd['voters'])} voter(s) with {rd['pct_votes']}% of votes "
-                     f"paid to {rd['to'][:8]}..{extra}{part}")
+                     f"paid to {rd['to']}{extra}{part}")
     for t in [t for t in res["tiers"] if t["pct_votes"] >= 0.5]:
         flags.append(f"tier: {t['voters']} voters ({t['pct_votes']}% of votes) get {t['rate']}%")
     for fx in res["fixed"]:
-        flags.append(f"fixed: voter {fx['address'][:8]}.. ({fx['pct_votes']}% of votes) "
+        flags.append(f"fixed: voter {fx['address']} ({fx['pct_votes']}% of votes) "
                      f"gets {fx['ark_per_run']:g} ARK per run")
     for o in res["off_rate"]:
-        flags.append(f"voter {o['address'][:8]}.. ({o['pct_votes']}% of votes) gets {o['rate']}%")
+        flags.append(f"voter {o['address']} ({o['pct_votes']}% of votes) gets {o['rate']}%")
     if res["excluded"]["pct_votes"] >= 2:
         flags.append(f"{res['excluded']['count']} voters ({res['excluded']['pct_votes']}% of votes) "
                      f"unpaid: self-vote, blacklist or new")
