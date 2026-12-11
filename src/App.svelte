@@ -2,7 +2,6 @@
   import { onMount } from "svelte";
   import Header from "./components/Header.svelte";
   import Delegates from "./pages/Delegates.svelte";
-  import Shares from "./pages/Shares.svelte";
   import Blocks from "./pages/Blocks.svelte";
   import BlockPage from "./pages/Block.svelte";
   import Transactions from "./pages/Transactions.svelte";
@@ -41,13 +40,11 @@
 
 <Header />
 {#if live.status === "offline" && !live.tip}
-  <div class="page"><div class="notice error">Could not reach the Mainsail API ({PRIMARY_API}): {live.error}. Retrying…</div></div>
+  <div class="page"><div class="notice error">Could not reach the IceRoot API ({PRIMARY_API}): {live.error}. Retrying…</div></div>
 {:else if ready}
   {#key route.parts.join("/")}
     {#if page === "" || page === "validators" || page === "delegates"}
       <Delegates />
-    {:else if page === "shares"}
-      <Shares />
     {:else if page === "blocks"}
       <Blocks />
     {:else if page === "block" && route.parts[1]}
@@ -66,8 +63,8 @@
   {/key}
 {/if}
 <footer>
-  {TITLE} · open source · not affiliated with ARK · data from
-  <span class="mono">{PRIMARY_API.replace(/^https?:\/\//, "")}</span>
+  {TITLE} · an independent, open-source explorer for the IceRoot testnet · not affiliated with IceRoot · data from
+  <span class="mono">{PRIMARY_API.replace(/^https?:\/\//, "").replace(/\/api$/, "")}</span>
 </footer>
 
 <style>

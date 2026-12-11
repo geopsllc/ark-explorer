@@ -1,33 +1,45 @@
 /**
- * Near-live chain state: the tip, recent blocks/transactions and the current round.
+ * Live chain state: the tip, recent blocks and transactions, and the current round.
  *
- * Two sources, because the testnet's REST API runs one block behind (measured Nov 2026: block N
- * shows up there only once block N+1 is committed, ~8.7 s after N's timestamp, or much later
- * when N+1 needed extra consensus rounds):
- * - the node's JSON-RPC (eth_getBlockByNumber "latest") has a block 1-1.4 s after its timestamp.
- *   It is load-balanced over nodes that can be a block apart, so "latest" sometimes goes back
- *   one: older answers are ignored. The tip watcher polls shortly after the next block is due
- *   (+0.9, +1.3, +1.7, +2.2 s…),
- *   then every 1.5 s (later consensus rounds; ~18 s after a missed proposal, ~32 s after two, see
- *   chain.ts), slower once the chain looks stalled: ~20-30 requests/min, under the RPC limit.
- *   Those blocks only say number, hash, proposer and time; they are shown as provisional blocks
- *   of the round (`live.head`, the Forging View) until REST has them;
- * - REST (/blocks?number.from=<tip+1>) gives the full blocks (consensus round, fees,
- *   transactions). It is polled as soon as the tip watcher shows that REST has something new.
- *   Without RPC the poller falls back to its own schedule (a block reaches REST ~16 s after the
- *   one before it).
+ * Built for the fewest requests:
+ * - new blocks are PUSHED: the indexer's event stream (GET /indexer/api/events, server-sent
+ *   events) sends `block.applied` with height, hash, time and transaction count 1-3.5 s after the
+ *   block's slot starts. No polling at all.
+ * - a block's producer, slot and round need no request: the producer of slot s is
+ *   order[s mod 53] of its round, and the order is drawn locally (chain.ts). Its reward comes from
+ *   the producer's seated rank. Only a block WITH transactions is read whole (/block: one request)
+ *   for its fees and transactions.
+ * - the round view runs on the clock: a round is a fixed window of 53 slots, so slots turn
+ *   forging/late/missed and the next round begins on time, without any request. The next round's
+ *   order is drawn ahead from the current seats; when its first block arrives the relay's
+ *   /round/validators confirms it (one request per round, ~7 minutes).
  *
- * Only one visible tab per browser polls (leader election over localStorage); it shares what it
- * gets with the other tabs over BroadcastChannel, so extra tabs cost no requests. Hidden tabs
- * stop polling and catch up when they become visible again.
+ * On start: /search/blocks (the latest 100 blocks), /round/validators and the supply (/asset/list):
+ * three requests, plus /network/configuration once a day (reward tiers). After a gap the stream
+ * resumes from its last event id by itself; a stream reset or a hole in the heights reads the
+ * missing blocks with one /search/blocks request.
+ *
+ * Every visible tab holds its own stream (the indexer allows 8 per client); a hidden tab closes it
+ * after a minute and catches up when it is shown again.
  */
-import { ApiError, get, RateLimitError, rpc } from "./api";
-import { STORE } from "./site";
-import { chain, initChain, roundArrivalMs, roundGraceMs, roundOf, roundOrder, roundStart } from "./chain";
-import { checksum, CONSENSUS, mapBlock, mapTx } from "./ms";
-import { addBlock, buildRound, cloneRound, inferRound, type RoundBlock, type RoundInfo } from "./roundview";
-import { load, remove, save } from "./storage";
-import { inBlock } from "./txinfo";
+import { ApiError, indexer, RateLimitError, relay } from "./api";
+import { INDEXER_API, STORE } from "./site";
+import {
+  cachedRound,
+  chain,
+  currentRound,
+  loadConfiguration,
+  orderFromSeats,
+  rememberRound,
+  rewardOfRank,
+  roundFirstSlot,
+  roundOfSlot,
+  slotOf,
+  type RoundOrder,
+} from "./chain";
+import { mapBlock, mapSummary, ROOT_ASSET } from "./ice";
+import { addBlock, emptyRound, type RoundInfo } from "./roundview";
+import { load, save } from "./storage";
 import type { Block, Transaction } from "./types";
 
 export type LiveStatus = "connecting" | "live" | "delayed" | "offline" | "rate-limited";
@@ -35,39 +47,33 @@ export type { RoundInfo };
 
 const KEEP_BLOCKS = 100;
 const KEEP_TXS = 100;
-/** RPC polls after the next block is due (head + 8 s); RPC has a block 1-1.4 s after its timestamp */
-const HEAD_OFFSETS = [900, 1300, 1700, 2200, 2800, 3600, 5000, 7000];
-/** REST fallback polls (no RPC) after the next block is due on REST (tip + 2 × 8 s: it lags a block) */
-const POLL_OFFSETS = [700, 1200, 1700, 2300, 3000, 4000, 5500, 7000];
-/** REST polls after the tip watcher saw REST should have more (it gets block N ~0.7 s after RPC has N+1) */
-const CATCH_OFFSETS = [0, 600, 1300, 2500, 4000];
 
-/** The newest block known: from RPC (ahead of REST), or the REST tip. */
+/** The newest block. */
 export interface Head {
   height: number;
-  /** timestamp, ms */
+  /** timestamp, ms (the start of its slot) */
   ms: number;
-  /** proposer address (EIP-55) */
+  /** producer address */
   proposer: string;
   hash: string;
 }
 
 export const live = $state({
-  /** newest block in the REST API (full data) */
+  /** newest block (full data) */
   tip: null as Block | null,
-  /** newest block known (RPC sees it ~8 s before REST): drives heights, timing and the round view */
   head: null as Head | null,
   blocks: [] as Block[],
   txs: [] as Transaction[],
+  /** the round of the current slot (by the clock, not by the tip) */
   round: null as RoundInfo | null,
   status: "connecting" as LiveStatus,
   error: "",
-  leader: false,
-  /** corrected wall clock in ms, ticks every 500 ms */
+  leader: true,
+  /** corrected wall clock in ms, ticks every 250 ms */
   now: Date.now(),
   clockOffset: 0,
   lastSuccess: 0,
-  /** total supply in arktoshi, as of supplyHeight; kept current by adding each new block's reward */
+  /** ROOT supply in base units, as of supplyHeight; kept current from each block's reward and burned fees */
   supply: null as bigint | null,
   supplyHeight: 0,
 });
@@ -83,15 +89,10 @@ export function onNewBlocks(fn: Listener): () => void {
 export const nowMs = () => Date.now() + live.clockOffset;
 
 // ---------- clock correction ----------
-// RPC has a block 1-1.4 s after its timestamp (testnet, Nov 2026). If the arrival delay is far
-// outside that the local clock is wrong; correct it so countdowns and "proposing now" stay right.
-// (REST arrivals say nothing about the clock: they depend on when the NEXT block is committed.)
-// Only tight samples count: the block must have been missing from a poll made shortly before the
-// one that found it. A block that was simply fetched late (slow network, a busy or throttled tab)
-// says nothing about the clock, and counting it would push the poll schedule later and later.
+// The stream shows a block 1-3.5 s after its slot starts (testnet, Dec 2026). A median far outside
+// that means the local clock is off: correct it so countdowns and "forging now" stay right.
 const delays: number[] = [];
-const TIGHT_MS = 1500;
-const EXPECTED_DELAY_MS = 1100;
+const EXPECTED_DELAY_MS = 2200;
 function noteArrival(ms: number) {
   const d = Date.now() - ms;
   if (d < -120_000 || d > 120_000) return;
@@ -100,23 +101,88 @@ function noteArrival(ms: number) {
   if (delays.length < 3) return;
   const sorted = [...delays].sort((a, b) => a - b);
   const skew = sorted[sorted.length >> 1] - EXPECTED_DELAY_MS;
-  live.clockOffset = Math.abs(skew) > 2500 ? -skew : 0;
+  live.clockOffset = Math.abs(skew) > 3000 ? -skew : 0;
 }
-/** The last RPC poll that saw no new block: which height it waited for and when it was sent (local clock). */
-let lastEmpty = { height: 0, at: 0 };
+
+// ---------- round orders ----------
+
+/**
+ * The order of `round`: the relay's (confirmed), else drawn from the latest seats known. A round
+ * whose seats changed shows the drawn order until its first block confirms it.
+ */
+function orderFor(round: number): RoundOrder | undefined {
+  const hit = cachedRound(round);
+  if (hit) return hit;
+  for (let r = round - 1; r >= round - 3; r--) {
+    const prev = cachedRound(r);
+    if (prev) {
+      const drawn = orderFromSeats(round, prev.seats, false);
+      rememberRound(drawn);
+      return drawn;
+    }
+  }
+  return undefined;
+}
+
+function producerOf(slot: number): { address: string; rank: number } | undefined {
+  const o = orderFor(roundOfSlot(slot));
+  if (!o) return undefined;
+  const address = o.order[slot - roundFirstSlot(o.round)];
+  const seat = o.seats.find((s) => s.address === address);
+  return address ? { address, rank: seat?.rank ?? 0 } : undefined;
+}
+
+/** Make `live.round` the round of `slot` (built from the blocks we have). */
+function showRound(slot: number) {
+  const number = roundOfSlot(slot);
+  const o = orderFor(number);
+  if (!o) return;
+  const cur = live.round;
+  if (cur && cur.number === number && cur.confirmed === o.confirmed && cur.order[0] === o.order[0]) return;
+  const r = emptyRound(number, roundFirstSlot(number), o.order, o.confirmed);
+  for (const b of live.blocks) if (b.round === number) addBlock(r, { height: b.height, id: b.id, slot: b.slot, producer: b.generator.address });
+  live.round = r;
+}
+
+/** Confirm a round's order with the relay once it has a block (one request per round). */
+let confirming = 0;
+async function confirmRound(round: number) {
+  if (cachedRound(round)?.confirmed || confirming === round) return;
+  confirming = round;
+  try {
+    for (let i = 0; i < 4; i++) {
+      const o = await currentRound("live").catch((e) => {
+        if (e instanceof RateLimitError) throw e;
+        return null;
+      });
+      if (o && o.round >= round) break;
+      await new Promise((r) => setTimeout(r, 1500)); // the relay is a moment behind the indexer
+    }
+  } catch {
+    /* rate limited: the drawn order stays */
+  } finally {
+    confirming = 0;
+  }
+  const o = cachedRound(round);
+  if (!o?.confirmed) return;
+  // blocks attributed by the drawn order: re-attribute (a seat change moved the order)
+  let changed = false;
+  for (const b of live.blocks) {
+    if (b.round !== round) continue;
+    const p = o.order[b.slot - roundFirstSlot(round)];
+    if (p && p !== b.generator.address) {
+      b.generator = { address: p, publicKey: p };
+      changed = true;
+    }
+  }
+  if (changed) live.blocks = [...live.blocks];
+  if (live.round?.number === round) {
+    live.round = null;
+    showRound(slotOf(nowMs()));
+  }
+}
 
 // ---------- applying blocks ----------
-
-async function fetchBlockTxs(b: Block, priority: "live" | "interactive"): Promise<Transaction[]> {
-  if (!b.transactions) return [];
-  const out: Transaction[] = [];
-  for (let page = 1; out.length < b.transactions && page <= 3; page++) {
-    const body = await get(`/blocks/${b.id}/transactions?page=${page}&limit=100`, priority);
-    out.push(...(body.data as any[]).map(mapTx));
-    if ((body.data as any[]).length < 100) break;
-  }
-  return inBlock(out, b);
-}
 
 function applyBlocks(blocks: Block[], txs: Transaction[], notify = true) {
   if (!blocks.length) return;
@@ -128,31 +194,33 @@ function applyBlocks(blocks: Block[], txs: Transaction[], notify = true) {
   if (live.supply !== null) {
     for (const b of newer) {
       if (b.height > live.supplyHeight) {
-        live.supply += BigInt(b.forged.reward);
+        live.supply += BigInt(b.forged.reward) - BigInt(b.forged.burned ?? "0");
         live.supplyHeight = b.height;
       }
     }
   }
   live.blocks = [...newer.slice().reverse(), ...live.blocks].slice(0, KEEP_BLOCKS);
   const ids = new Set(newer.map((b) => b.id));
-  const newTxs = txs.filter((t) => ids.has(t.blockId)).sort((a, b) => (b.height ?? 0) - (a.height ?? 0));
+  const newTxs = txs.filter((t) => ids.has(t.blockId) && t.typeName !== "BLOCK").sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.position ?? 0) - (a.position ?? 0));
   if (newTxs.length) live.txs = [...newTxs, ...live.txs].slice(0, KEEP_TXS);
-  live.lastSuccess = Date.now();
-  live.status = "live";
-  live.error = "";
-  // provisional blocks REST now has are replaced by the real ones
   const tip = live.tip;
-  for (const h of [...heads.keys()]) if (h <= tip.height) heads.delete(h);
-  if (!live.head || tip.height >= live.head.height) {
-    live.head = { height: tip.height, ms: tip.timestamp.unix * 1000, proposer: tip.generator.address, hash: tip.id };
+  live.head = { height: tip.height, ms: tip.timestamp.unix * 1000, proposer: tip.generator.address, hash: tip.id };
+  live.lastSuccess = Date.now();
+  // the round view
+  showRound(slotOf(nowMs()));
+  const r = live.round;
+  if (r) {
+    let added = false;
+    for (const b of newer) {
+      if (b.round === r.number && !r.forged[b.slot]) {
+        addBlock(r, { height: b.height, id: b.id, slot: b.slot, producer: b.generator.address });
+        added = true;
+      }
+    }
+    if (added) live.round = { ...r };
   }
-  // round bookkeeping
-  for (const b of newer) {
-    const r = restRound;
-    if (r && roundOf(b.height) === r.number && b.height === r.startHeight + r.count) addBlock(r, toRoundBlock(b));
-  }
-  syncRound().catch(() => {});
-  // the initial/catch-up window is state, not news: pages would otherwise all reload at start
+  const opened = newer.find((b) => !cachedRound(b.round)?.confirmed);
+  if (opened && notify) confirmRound(opened.round);
   if (!notify) return;
   for (const fn of listeners) {
     try {
@@ -163,500 +231,261 @@ function applyBlocks(blocks: Block[], txs: Transaction[], notify = true) {
   }
 }
 
-const toRoundBlock = (b: Block): RoundBlock => ({ height: b.height, id: b.id, proposer: b.generator.address, round: b.round });
-
-/** Blocks RPC has shown that REST does not have yet (height > live.tip), by height. */
-const heads = new Map<number, Head>();
-
-/** A newer block from RPC (or from the leader tab). */
-function noteHead(list: Head[]) {
-  const tipHeight = live.tip?.height ?? 0;
-  let top = live.head;
-  for (const h of list) {
-    if (h.height > tipHeight) heads.set(h.height, h);
-    if (!top || h.height > top.height) top = h;
-  }
-  if (top && top !== live.head) {
-    live.head = top;
-    live.lastSuccess = Date.now();
-    if (live.status !== "live" && live.status !== "rate-limited") live.status = "live";
-    syncRound().catch(() => {});
-    kickRest();
-  }
+/** A block from its stream event: producer and reward worked out locally. */
+function eventBlock(d: any): Block {
+  const ms = Number(d.timestamp);
+  const slot = slotOf(ms);
+  const p = producerOf(slot);
+  const reward = p?.rank ? rewardOfRank(p.rank) : 0n;
+  return mapSummary(
+    {
+      block_identifier: d.block_identifier,
+      timestamp: ms,
+      producer: p?.address ?? "",
+      round: roundOfSlot(slot),
+      number_of_transactions: d.number_of_transactions,
+      payload_length: 0,
+      total_fee: "0",
+      reward: reward.toString(),
+    },
+    d.block_identifier.index,
+  );
 }
 
-/**
- * The current round as REST blocks describe it (consensus rounds and re-proposals exact). What is
- * shown, `live.round`, is this plus the provisional RPC blocks after it.
- */
-let restRound: RoundInfo | null = null;
-
-function showRound() {
-  if (!restRound) return;
-  const r = cloneRound(restRound);
-  for (let h = r.startHeight + r.count; r.count < chain.activeDelegates && roundOf(h) === r.number; h++) {
-    const hd = heads.get(h);
-    if (!hd) break;
-    addBlock(r, { height: h, id: hd.hash, proposer: hd.proposer, round: firstRound(r, hd.proposer) });
-  }
-  live.round = r;
+/** Blocks between `from` and `to` (inclusive, at most 100) from the indexer, oldest first. */
+async function blocksBetween(from: number, to: number, priority: "interactive" | "live" | "background"): Promise<Block[]> {
+  const r = await indexer("/search/blocks", { min_block: from, max_block: to, limit: 100 }, priority);
+  const tip = Number(r.block_identifier?.index ?? to);
+  return ((r.blocks ?? []) as any[]).map((b) => mapSummary(b, tip)).sort((a, b) => a.height - b.height);
 }
 
-/**
- * Consensus round of a provisional block. inferRound anchors on the round's earlier blocks; for
- * the round's first block a predicted order (see predictRound) anchors it instead, so a missed
- * first turn shows. A predicted rotation can be off by a re-proposal at the previous round's
- * end, so only a few turns of misses are believed; the REST block has the exact round anyway.
- */
-function firstRound(r: RoundInfo, proposer: string): number {
-  if (r.count > 0 || predicted !== r.number) return inferRound(r, proposer);
-  const k = r.order.findIndex((a) => a.toLowerCase() === proposer.toLowerCase());
-  return k >= 0 && k <= 6 ? k : 0;
-}
-
-/** Make `live.round` describe the round of the next block (after the head). */
-let roundLoading: Promise<void> | null = null;
-async function syncRound(): Promise<void> {
-  const tip = live.tip;
-  if (!tip) return;
-  const next = roundOf(Math.max(tip.height, live.head?.height ?? 0) + 1);
-  const start = roundStart(next);
-  if (restRound?.number === next && restRound.count === Math.max(0, tip.height - start + 1)) return showRound();
-  if (roundLoading) return roundLoading;
-  roundLoading = (async () => {
-    try {
-      const list = await roundOrder(next, "interactive");
-      // the round's REST blocks up to the tip (at most 52)
-      let blocks = live.blocks.filter((b) => b.height >= start);
-      const tipNow = live.tip?.height ?? tip.height;
-      if (tipNow >= start && blocks.length < tipNow - start + 1) {
-        const body = await get(`/blocks?number.from=${start}&number.to=${tipNow}&orderBy=number:asc&limit=100`, "interactive");
-        blocks = (body.data as any[]).map(mapBlock);
-      }
-      const r = buildRound(next, start, list, blocks.map(toRoundBlock));
-      // blocks that arrived meanwhile
-      for (const b of [...live.blocks].reverse()) if (b.height === r.startHeight + r.count && roundOf(b.height) === next) addBlock(r, toRoundBlock(b));
-      if (!restRound || restRound.number <= next) restRound = r;
-      recordRawOrder(next);
-    } catch {
-      // the next round's order is not out yet (REST has it ~1 block later): work it out from the
-      // consensus contract, else keep showing the last round
-      if (await predictRound(next).catch(() => false)) return;
-    } finally {
-      roundLoading = null;
+/** Full block (fees, burned fees, transactions) for the blocks that have transactions. */
+async function withTransactions(blocks: Block[], priority: "live" | "background"): Promise<{ blocks: Block[]; txs: Transaction[] }> {
+  const txs: Transaction[] = [];
+  const out: Block[] = [];
+  for (const b of blocks) {
+    if (!b.transactions) {
+      out.push(b);
+      continue;
     }
-    showRound();
-  })();
-  return roundLoading;
-}
-
-// ---------- the next round's order before REST has it ----------
-// Mainsail draws each round's validators in the consensus contract (shuffled with prevrandao, so
-// it cannot be computed) when the previous round's last block is committed; the proposer of turn
-// s is list[(totalRound + s) % 53]. REST publishes the round only once it has that last block,
-// which is one block (or a missed turn, ~17 s) after RPC shows it, so the new round's first turns
-// had no countdown, Now or Late. JSON-RPC eth_call answers from the latest state only (block tags
-// are ignored), so the running round's list is read while it runs, and the next one right after
-// its last block shows up.
-const GET_ROUND_VALIDATORS = "0xa250eaf1"; // ConsensusV1.getRoundValidators()
-const rawOrders = new Map<number, string[]>();
-const rawPending = new Set<number>();
-/** round whose order is predicted (until REST's replaces it) */
-let predicted = 0;
-
-/** getRoundValidators() -> addresses (each element is a tuple that starts with the address) */
-async function contractOrder(): Promise<string[]> {
-  const hex: string = await rpc("eth_call", [{ to: CONSENSUS, data: GET_ROUND_VALIDATORS }, "latest"], "background");
-  const d = hex.replace(/^0x/, "");
-  const word = (i: number) => Number.parseInt(d.slice(i * 64, (i + 1) * 64), 16);
-  const base = word(0) / 32;
-  const n = word(base);
-  const out: string[] = [];
-  for (let i = 0; i < n; i++) {
-    const at = base + 1 + word(base + 1 + i) / 32;
-    out.push("0x" + d.slice(at * 64 + 24, (at + 1) * 64).toLowerCase());
+    try {
+      const r = await indexer("/block", { block_identifier: { index: b.height } }, priority);
+      const full = mapBlock(r.block);
+      out.push(full.block);
+      txs.push(...full.txs);
+    } catch {
+      out.push(b);
+    }
   }
-  return out;
+  return { blocks: out, txs };
 }
 
-/** Read the running round's contract list (needed to know where its rotation started). */
-function recordRawOrder(round: number) {
-  const lastHeight = roundStart(round + 1) - 1;
-  // RPC nodes run up to a block apart: stay clear of the round's last block
-  if (rawOrders.has(round) || rawPending.has(round) || (live.head?.height ?? 0) > lastHeight - 3) return;
-  rawPending.add(round);
-  contractOrder()
-    .then((list) => {
-      if (list.length === chain.activeDelegates) rawOrders.set(round, list);
-      for (const k of rawOrders.keys()) if (k < round - 2) rawOrders.delete(k);
-    })
-    .catch(() => {})
-    .finally(() => rawPending.delete(round));
-}
+// Events are applied in order, one at a time (a block with transactions waits for its /block read).
+let queue: Promise<unknown> = Promise.resolve();
+const enqueue = (fn: () => Promise<void>) => (queue = queue.then(fn).catch((e) => console.warn(e)));
 
-/**
- * Round `next` from the contract, rotated to the turn its first block will be proposed on: the
- * previous round's rotation (where its turn 0 sits in its contract list) plus the turns it used
- * (blocks, misses and re-proposals: totalRound grows by the same). The first block re-anchors the
- * rotation, and REST's order replaces this once it is out.
- */
-async function predictRound(next: number): Promise<boolean> {
-  const n = chain.activeDelegates;
-  const prev = live.round;
-  const prevRaw = rawOrders.get(next - 1);
-  if (!prev || prev.number !== next - 1 || prev.count < n || !prevRaw) return false;
-  const t0 = prevRaw.indexOf(prev.order[0].toLowerCase());
-  if (t0 < 0) return false;
-  let raw = rawOrders.get(next);
-  for (let tries = 0; !raw && tries < 5; tries++) {
-    const list = await contractOrder();
-    // a node a block behind still has the previous round's list
-    if (list.length === n && list.some((a, i) => a !== prevRaw[i])) raw = list;
-    else await new Promise((r) => setTimeout(r, 1000));
+async function onApplied(d: any) {
+  noteArrival(Number(d.timestamp));
+  const h = Number(d.block_identifier?.index);
+  const tip = live.tip?.height ?? 0;
+  if (!tip || h <= tip) return;
+  if (h > tip + 1) {
+    // a hole (missed events): read it, then this block
+    await catchUp(h - 1);
   }
-  if (!raw || (restRound && restRound.number >= next)) return false;
-  rawOrders.set(next, raw);
-  const t = (t0 + prev.nextSlot) % n;
-  const order = raw.map((_, i) => checksum(raw![(t + i) % n]));
-  restRound = buildRound(next, roundStart(next), order, []);
-  predicted = next;
-  showRound();
-  return true;
+  if (chain.nextMilestone && h >= chain.nextMilestone && h >= configCheckedAt + 50) {
+    // new milestone (rewards start or change): read the configuration again
+    configCheckedAt = h;
+    save(configKey, null);
+    await config().catch(() => {});
+  }
+  let b = eventBlock(d);
+  let txs: Transaction[] = [];
+  if (b.transactions) ({ blocks: [b], txs } = await withTransactions([b], "live"));
+  if (!b.generator.address) {
+    // no order known for its round yet (a fresh start across a round change): ask the relay
+    await currentRound("live").catch(() => null);
+    b = { ...b, generator: { address: producerOf(b.slot)?.address ?? "", publicKey: producerOf(b.slot)?.address ?? "" } };
+  }
+  live.status = "live";
+  live.error = "";
+  applyBlocks([b], txs);
 }
 
-// ---------- initial load / resync ----------
-async function resync(priority: "interactive" | "live" = "interactive") {
-  await initChain(priority);
-  const body = await get("/blockchain", priority);
-  const h: number = Number(body.data.block.number);
-  if (body.data.supply) {
-    live.supply = BigInt(body.data.supply);
-    live.supplyHeight = h;
+function onReverted(d: any) {
+  const h = Number(d.block_identifier?.index);
+  if (!live.tip || h > live.tip.height) return;
+  // a reorganisation (rare): drop the block and everything above it; the replacing blocks follow
+  live.blocks = live.blocks.filter((b) => b.height < h);
+  live.txs = live.txs.filter((t) => (t.height ?? 0) < h);
+  live.tip = live.blocks[0] ?? null;
+  if (live.tip) live.head = { height: live.tip.height, ms: live.tip.timestamp.unix * 1000, proposer: live.tip.generator.address, hash: live.tip.id };
+  live.supply = null; // re-read with the next resync
+  live.round = null;
+  showRound(slotOf(nowMs()));
+}
+
+/** Read the blocks after the tip up to `to` (or the latest), in pages of 100. */
+async function catchUp(to?: number) {
+  for (let i = 0; i < 20 && live.tip; i++) {
+    const from = live.tip.height + 1;
+    if (to !== undefined && from > to) return;
+    const blocks = await blocksBetween(from, to ?? from + 99, "background");
+    if (!blocks.length) return;
+    const full = await withTransactions(blocks, "background");
+    applyBlocks(full.blocks, full.txs);
+    if (blocks.length < 100) return;
   }
-  const blocks = ((await get(`/blocks?number.from=${Math.max(1, h - KEEP_BLOCKS + 1)}&number.to=${h}&orderBy=number:asc&limit=100`, priority)).data as any[]).map(mapBlock);
+}
+
+// ---------- initial load ----------
+
+const configKey = `${STORE}:config`;
+let configCheckedAt = 0;
+async function config() {
+  const c = load<{ at: number; tiers: string[]; next: number; bt: number; n: number; epoch: number }>(configKey);
+  if (c && Date.now() - c.at < 24 * 3600_000 && (!c.next || (live.tip?.height ?? 0) < c.next)) {
+    Object.assign(chain, { rewardTiers: c.tiers, nextMilestone: c.next, blocktime: c.bt, activeDelegates: c.n, epochMs: c.epoch });
+    return;
+  }
+  await loadConfiguration("background");
+  save(configKey, { at: Date.now(), tiers: chain.rewardTiers, next: chain.nextMilestone, bt: chain.blocktime, n: chain.activeDelegates, epoch: chain.epochMs });
+}
+
+async function supply() {
+  const r = await relay("/asset/list", { limit: 1 }, "background");
+  const a = ((r.assets ?? []) as any[]).find((x) => x.currency?.metadata?.asset_id === ROOT_ASSET);
+  if (!a) return;
+  live.supply = BigInt(a.supply);
+  live.supplyHeight = Number(r.block_identifier?.index ?? 0);
+}
+
+async function resync() {
+  const [r] = await Promise.all([
+    indexer("/search/blocks", { limit: 100 }, "interactive"),
+    currentRound("interactive"),
+    config().catch(() => {}),
+  ]);
+  const tip = Number(r.block_identifier?.index ?? 0);
+  const blocks = ((r.blocks ?? []) as any[]).map((b) => mapSummary(b, tip));
   live.tip = null;
   live.blocks = [];
   live.round = null;
-  restRound = null;
   applyBlocks(blocks, [], false);
-  // transactions of the last few blocks so the live list is not empty
-  const withTxs = live.blocks.filter((b) => b.transactions > 0).slice(0, 4);
-  const txs = (await Promise.all(withTxs.map((b) => fetchBlockTxs(b, priority).catch(() => [])))).flat();
-  if (txs.length) live.txs = txs.sort((a, b) => (b.height ?? 0) - (a.height ?? 0)).slice(0, KEEP_TXS);
+  // the supply as of a block in the window, then each newer block's reward and burned fees
+  supply()
+    .then(() => {
+      const above = live.blocks.filter((b) => b.height > live.supplyHeight);
+      for (const b of above) live.supply! += BigInt(b.forged.reward); // their fees are read whole below
+      live.supplyHeight = Math.max(live.supplyHeight, live.tip?.height ?? 0);
+    })
+    .catch(() => {});
 }
 
-// ---------- leader election (one polling tab per browser) ----------
-const tabId = Math.random().toString(36).slice(2);
-const leaderKey = () => `${STORE}:leader`;
-let channel: BroadcastChannel | null = null;
+// ---------- the event stream ----------
+let es: EventSource | null = null;
+let lastEventAt = 0;
+let hiddenSince = 0;
 
-function electLeader() {
-  if (!channel) {
-    live.leader = !document.hidden;
-    return;
-  }
-  const now = Date.now();
-  const cur = load<{ id: string; ts: number }>(leaderKey());
-  if (document.hidden) {
-    if (cur?.id === tabId) remove(leaderKey());
-    live.leader = false;
-    return;
-  }
-  if (!cur || cur.id === tabId || now - cur.ts > 5000) {
-    save(leaderKey(), { id: tabId, ts: now });
-    live.leader = load<{ id: string }>(leaderKey())?.id === tabId;
-  } else {
-    live.leader = false;
-  }
-}
-
-// ---------- the REST poller ----------
-let lastPoll = 0;
-let failures = 0;
-
-/** Poll times after `base` (ms): tightly after `due` (base + offsets), then every 2 s (later
- * consensus rounds), every 5 s after 2 minutes and every 15 s after 10 (stalled). */
-function schedule(base: number, firstDue: number, offsets: number[], fast = 2000): (now: number) => number {
-  return (now) => {
-    const due = base + firstDue;
-    for (const o of offsets) if (due + o >= now) return due + o;
-    const e = now - base;
-    const step = e < 120_000 ? fast : e < 600_000 ? 5000 : 15_000;
-    return base + Math.ceil(e / step) * step;
-  };
-}
-
-function nextAt(at: (now: number) => number, after: number, now: number): number {
-  let t = at(now);
-  while (t <= after + 400) t = at(t + 1);
-  return t;
-}
-
-/** REST should have more than it has shown: RPC is at least 2 blocks ahead of it (REST lags one). */
-const restBehind = () => !!live.tip && !!live.head && live.head.height - 1 > live.tip.height;
-
-/** RPC answers: REST polls follow the tip watcher instead of their own schedule. */
-let rpcOk = false;
-/** since when REST has been behind the head (to pace the catch-up polls) */
-let behindSince = 0;
-
-function nextPollAt(now: number): number {
-  if (rpcOk) {
-    if (!restBehind()) return now + 2000; // nothing to fetch yet: look again when woken or in 2 s
-    behindSince ||= now;
-    return nextAt(schedule(behindSince, 0, CATCH_OFFSETS), lastPoll, now);
-  }
-  // no RPC: REST shows a block ~16 s after the one before it (it waits for the next commit)
-  return nextAt(schedule(live.tip!.timestamp.unix * 1000, 2 * chain.blocktime * 1000, POLL_OFFSETS), lastPoll, now);
-}
-
-async function poll(leader = true) {
-  const tip = live.tip!;
-  const from = tip.height + 1;
-  if (leader) lastPoll = nowMs();
-  const body = await get(`/blocks?number.from=${from}&orderBy=number:asc&limit=100`, "live");
-  const blocks = (body.data as any[]).map(mapBlock);
-  failures = 0;
-  if (!blocks.length) {
+function openStream() {
+  if (es) return;
+  es = new EventSource(`${INDEXER_API}/events`);
+  es.addEventListener("open", () => {
+    live.status = "live";
+    live.error = "";
     live.lastSuccess = Date.now();
-    if (live.status !== "live") live.status = "live";
-    return false;
-  }
-  const txs = (await Promise.all(blocks.map((b) => fetchBlockTxs(b, "live").catch(() => [] as Transaction[])))).flat();
-  applyBlocks(blocks, txs);
-  behindSince = restBehind() ? nowMs() : 0; // still behind: ask again right away
-  channel?.postMessage({ type: "blocks", blocks, txs, clockOffset: live.clockOffset });
-  return blocks.length === 100; // more to catch up
-}
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-/** a sleep that kickRest() can end early (the tip watcher saw REST should have a new block) */
-let wakeRest: (() => void) | null = null;
-const nap = (ms: number) =>
-  new Promise<void>((r) => {
-    const t = setTimeout(() => ((wakeRest = null), r()), ms);
-    wakeRest = () => (clearTimeout(t), (wakeRest = null), r());
+    // events missed while the stream was down: the browser resumes from the last id it saw, but
+    // a first connection starts at the newest event, so close any hole behind the tip (only when
+    // a newer block can exist: a slot after the tip's has ended)
+    void enqueue(async () => {
+      if (live.tip && slotOf(nowMs() - 3000) > live.tip.slot) await catchUp();
+    });
   });
-function kickRest() {
-  if (restBehind()) wakeRest?.();
+  es.addEventListener("block.applied", (ev) => {
+    lastEventAt = Date.now();
+    const d = JSON.parse((ev as MessageEvent).data);
+    void enqueue(() => onApplied(d));
+  });
+  es.addEventListener("block.reverted", (ev) => {
+    lastEventAt = Date.now();
+    const d = JSON.parse((ev as MessageEvent).data);
+    void enqueue(async () => onReverted(d));
+  });
+  es.addEventListener("reset", () => {
+    // the id we resumed from is gone (or the index was rebuilt): read what was missed
+    void enqueue(() => catchUp());
+  });
+  es.addEventListener("error", () => {
+    live.status = "delayed";
+    live.error = "The block stream was interrupted; reconnecting…";
+  });
 }
+
+function closeStream() {
+  es?.close();
+  es = null;
+}
+
 let running = false;
-
-async function loop() {
-  for (;;) {
-    if (!live.leader || !live.tip) {
-      await sleep(1000);
-      continue;
-    }
-    // back after a long sleep (hidden tab, laptop lid): reload the recent window
-    if (live.lastSuccess && Date.now() - live.lastSuccess > KEEP_BLOCKS * chain.blocktime * 1000) {
-      try {
-        await resync("live");
-      } catch {
-        await sleep(3000);
-      }
-      continue;
-    }
-    // Sleep until the planned poll, then poll. (Asking for the next poll time again after waking
-    // would skip it: a timer always fires a little after its target, so the poll time has passed.)
-    const tipHeight = live.tip.height;
-    const behind = restBehind();
-    const at = nextPollAt(nowMs());
-    let wait = at - nowMs();
-    while (wait > 0 && live.leader && live.tip?.height === tipHeight && restBehind() === behind) {
-      await nap(Math.min(wait, 2000)); // wake at least every 2 s to notice a lost leadership or a new tip
-      wait = at - nowMs();
-    }
-    if (!live.leader || live.tip?.height !== tipHeight) continue;
-    if (rpcOk && !restBehind()) continue; // woken for nothing, or RPC came back
-    if (wait > 0) continue; // the REST lag state changed: plan again
-    try {
-      const more = await poll();
-      if (more) lastPoll = 0;
-    } catch (e: any) {
-      failures++;
-      if (e instanceof RateLimitError) {
-        live.status = "rate-limited";
-        live.error = e.message;
-        await sleep(Math.min(10_000, e.seconds * 1000));
-      } else {
-        live.status = failures >= 4 ? "offline" : "delayed";
-        live.error = e instanceof ApiError ? e.message : String(e);
-      }
-    }
-  }
-}
-
-// ---------- the tip watcher (JSON-RPC) ----------
-const hexNum = (x: string) => Number(BigInt(x));
-const toHead = (b: any): Head => ({
-  height: hexNum(b.number),
-  ms: hexNum(b.timestamp),
-  proposer: checksum(b.miner),
-  hash: String(b.hash).replace(/^0x/, ""),
-});
-const rpcBlock = async (tag: string): Promise<Head | null> => {
-  const b = await rpc("eth_getBlockByNumber", [tag, false]);
-  return b ? toHead(b) : null;
-};
-
-let lastHeadPoll = 0;
-let rpcFailures = 0;
-
-async function headLoop() {
-  for (;;) {
-    if (!live.leader || !live.tip) {
-      await sleep(1000);
-      continue;
-    }
-    const head = live.head ?? { height: live.tip.height, ms: live.tip.timestamp.unix * 1000 };
-    const at = nextAt(schedule(head.ms, chain.blocktime * 1000, HEAD_OFFSETS, 1500), lastHeadPoll, nowMs());
-    let wait = at - nowMs();
-    while (wait > 0 && live.leader && (live.head?.height ?? 0) <= head.height) {
-      await sleep(Math.min(wait, 2000));
-      wait = at - nowMs();
-    }
-    if (!live.leader || (live.head?.height ?? 0) > head.height) continue; // another tab told us
-    const sent = Date.now();
-    lastHeadPoll = nowMs();
-    try {
-      const top = await rpcBlock("latest");
-      rpcFailures = 0;
-      rpcOk = true;
-      live.lastSuccess = Date.now();
-      if (!top || top.height <= head.height) {
-        lastEmpty = { height: head.height + 1, at: sent };
-        continue;
-      }
-      // one new block that a poll just before had not seen: a tight measure of when it appeared
-      if (top.height === head.height + 1 && lastEmpty.height === top.height && sent - lastEmpty.at <= TIGHT_MS) noteArrival(top.ms);
-      // blocks skipped between two polls (rare): their proposers place the round's turns
-      const got = [top];
-      const from = Math.max(head.height, live.tip.height) + 1;
-      for (let h = Math.max(from, top.height - 4); h < top.height; h++) {
-        if (heads.has(h)) continue;
-        const b = await rpcBlock("0x" + h.toString(16)).catch(() => null);
-        if (b) got.push(b);
-      }
-      noteHead(got);
-      channel?.postMessage({ type: "head", heads: got, clockOffset: live.clockOffset });
-    } catch (e: any) {
-      rpcFailures++;
-      // REST takes over (its own schedule) until RPC answers again
-      if (e instanceof RateLimitError || rpcFailures >= 3) rpcOk = false;
-      wakeRest?.();
-      if (e instanceof RateLimitError) await sleep(e.seconds * 1000);
-    }
-  }
-}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function startLive() {
   if (running) return;
   running = true;
+  let lastSlot = -1;
   setInterval(() => {
     live.now = nowMs();
-    if (live.status === "live" && Date.now() - live.lastSuccess > 20_000) live.status = "delayed";
-  }, 500);
-
-  if (typeof BroadcastChannel !== "undefined") {
-    channel = new BroadcastChannel("ark-explorer");
-    channel.onmessage = (ev) => {
-      const m = ev.data;
-      if (live.leader) return;
-      if (m?.type === "head") {
-        if (typeof m.clockOffset === "number") live.clockOffset = m.clockOffset;
-        noteHead(m.heads as Head[]);
-        return;
-      }
-      if (m?.type !== "blocks") return;
-      const blocks = m.blocks as Block[];
-      const first = blocks.reduce((a, b) => Math.min(a, b.height), Infinity);
-      if (live.tip && first > live.tip.height + 1) {
-        resync("live").catch(() => {});
-        return;
-      }
-      if (typeof m.clockOffset === "number") live.clockOffset = m.clockOffset; // the leader measures the clock
-      applyBlocks(blocks, m.txs as Transaction[]);
-    };
-  }
-  electLeader();
-  setInterval(electLeader, 2000);
-  document.addEventListener("visibilitychange", electLeader);
-  window.addEventListener("pagehide", () => {
-    if (load<{ id: string }>(leaderKey())?.id === tabId) remove(leaderKey());
-  });
-
-  // followers stay fresh even if the leader's messages are missed (REST is always a block behind)
-  setInterval(() => {
-    if (!live.leader && !document.hidden && live.tip && nowMs() - live.tip.timestamp.unix * 1000 > 6 * chain.blocktime * 1000) {
-      poll(false).catch(() => {});
+    // a new round starts on time, whether a block came or not
+    const s = slotOf(live.now);
+    if (s !== lastSlot) {
+      lastSlot = s;
+      if (live.round && roundOfSlot(s) !== live.round.number) showRound(s);
     }
-  }, 8000);
+    if (es && es.readyState === EventSource.CLOSED) {
+      live.status = "offline";
+      closeStream();
+      setTimeout(openStream, 5000);
+    }
+  }, 250);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      hiddenSince = Date.now();
+      setTimeout(() => {
+        if (document.hidden && hiddenSince && Date.now() - hiddenSince >= 60_000) closeStream();
+      }, 60_000);
+    } else {
+      hiddenSince = 0;
+      if (!es && live.tip) {
+        // long away: reload the window if the hole is bigger than it, else read the hole
+        const behind = (nowMs() - live.tip.timestamp.unix * 1000) / (chain.blocktime * 1000);
+        if (behind > KEEP_BLOCKS) void enqueue(() => resync());
+        openStream();
+      }
+    }
+  });
 
   for (let attempt = 0; ; attempt++) {
     try {
       await resync();
+      live.status = "live";
       break;
     } catch (e: any) {
       live.status = e instanceof RateLimitError ? "rate-limited" : "offline";
-      live.error = e?.message ?? String(e);
+      live.error = e instanceof ApiError ? e.message : (e?.message ?? String(e));
       await sleep(Math.min(15_000, 2000 * (attempt + 1)));
     }
   }
-  loop();
-  headLoop();
+  openStream();
+  void lastEventAt;
 }
 
-// ---------- proposal turns (Forging View) ----------
+// ---------- slots (Forging View) ----------
 
-/** Timestamp (ms) of the newest block known. */
-const headMs = () => live.head?.ms ?? (live.tip?.timestamp.unix ?? 0) * 1000;
+/** The current slot with its fraction. */
+export const currentSlot = (now: number) => slotOf(now, true);
 
-/** Consensus round the next block number is most likely in now, from the time since the head. */
-function roundInProgress(now: number): number {
-  if (!live.head) return 0;
-  const e = now - headMs();
-  let r = 0;
-  // a round counts as over a little after its block would have shown up
-  while (r < 1000 && roundArrivalMs(r) + roundGraceMs(r) < e) r++;
-  return r;
-}
-
-/**
- * A turn shows as "Now" from shortly after its block is due, not from the moment the previous
- * block arrived: blocks are timestamped exactly blockTime (8 s) apart and RPC nodes show them
- * 1.2-3 s after their timestamp, so "Now" lasts about a second before the block pops up, as on
- * ARK Core mainnet. Until then the turn counts down like any other.
- */
-const DUE_DELAY_MS = 800;
-
-/**
- * The turn whose consensus round is running now (see roundview.ts), and whether its block is due
- * yet. `round` is the consensus round of the next block number (0 = no miss so far).
- */
-export function currentTurn(now: number): { slot: number; round: number; due: boolean } {
-  const r = roundInProgress(now);
-  const slot = (live.round?.nextSlot ?? 0) + r;
-  return { slot, round: r, due: !!live.head && now - headMs() >= roundArrivalMs(r) + DUE_DELAY_MS };
-}
-
-/**
- * The turn the views treat as current: the running turn once its block is due. Before that, the
- * last forged turn while the first proposer is still within blockTime (round 0), or halfway
- * before the running turn after misses, so the timed-out turn reads "late" and the running one
- * still counts down (roundview's turnStatus accepts the fraction).
- */
-export function currentSlot(now: number): number {
-  const t = currentTurn(now);
-  return t.due ? t.slot : t.round ? t.slot - 0.5 : t.slot - 1;
-}
-
-/** Expected time (ms, corrected clock) turn `slot` is due, assuming every turn before it succeeds. */
-export function slotStartMs(slot: number, now: number): number {
-  const tipMs = headMs();
-  const { slot: cur, round: r } = currentTurn(now);
-  if (slot < cur) return tipMs + (r ? roundArrivalMs(r - 1) : 0) + DUE_DELAY_MS;
-  return tipMs + roundArrivalMs(r) + (slot - cur) * chain.blocktime * 1000 + DUE_DELAY_MS;
-}
+/** When slot `slot` starts (ms, corrected clock). */
+export const slotStartMs = (slot: number, _now?: number) => chain.epochMs + slot * chain.blocktime * 1000;
 
 export { chain };

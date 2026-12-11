@@ -1,5 +1,5 @@
 {
-  "name": "ark-explorer-mainsail",
+  "name": "root-explorer",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -7,8 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test:rounds": "node tools/replay-rounds.mts"
+    "check": "svelte-check --tsconfig ./tsconfig.json"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.1",

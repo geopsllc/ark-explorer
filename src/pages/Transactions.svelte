@@ -2,23 +2,25 @@
   import { onDestroy, untrack } from "svelte";
   import Pager from "../components/Pager.svelte";
   import TxTable from "../components/TxTable.svelte";
-  import { pagedNewestFirst } from "../lib/api";
-  import { attachHeights } from "../lib/heights";
+  import { indexer } from "../lib/api";
+  import { attachTimes } from "../lib/blocktimes";
   import { live, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { route, setQuery } from "../lib/router.svelte";
   import { formatInt } from "../lib/format";
-  import { mapTx } from "../lib/ms";
+  import { mapTx } from "../lib/ice";
   import type { Transaction } from "../lib/types";
 
   const SIZE = 25;
   const page = $derived(Math.max(1, parseInt(route.query.page ?? "1", 10) || 1));
   let total = $state(0);
 
+  // user transactions are the ones that pay a fee (a FEE operation): blocks' reward payouts are left out
   const l = loader(async (signal) => {
-    const r = await pagedNewestFirst<any>("/transactions", page, SIZE, total, signal);
-    total = r.totalCount;
-    return attachHeights(r.data.map(mapTx), signal);
+    const r = await indexer("/search/transactions", { type: "FEE", offset: (page - 1) * SIZE, limit: SIZE }, "interactive", signal);
+    total = Number(r.total_count ?? 0);
+    const txs = ((r.transactions ?? []) as any[]).map((e) => mapTx(e.transaction, e.block_identifier?.hash, Number(e.block_identifier?.index)));
+    return attachTimes(txs, signal);
   });
   onDestroy(() => l.destroy());
   $effect(() => {

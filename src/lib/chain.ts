@@ -1,120 +1,148 @@
 /**
- * Round and proposer math for Mainsail (ARK's BFT chain), matching the node
- * (ArkEcosystem/mainsail: blockchain-utils round-calculator + proposer-calculator, validator-set):
+ * Slots, rounds and the forging order of IceRoot (heartwood-core docs/spec/blocks.md "Rounds and
+ * the forging order", docs/finality.md section 3.2). The testnet counts its rounds by slot:
  *
- * - A round is `roundValidators` (53) BLOCKS. Round 1 starts at the block after genesis, so
- *   round(height) = floor((height - genesis - 1) / 53) + 1. The testnet's genesis is the ARK
- *   devnet snapshot it started from, so it is read from the API once (the first block).
- * - Each block number is decided by consensus rounds 0, 1, 2…; the proposer of consensus round r
- *   is roundValidators[(totalRound + r) % 53], where totalRound grows by (commit round + 1) with
- *   every block. A block's `round` is the consensus round it was proposed in, so `round` > 0
- *   means the proposers of rounds 0…round-1 missed (the node's own ProposerReporter counts misses
- *   the same way).
- * - The API stores each round's validators in proposal order (`/rounds/{n}`). Some stored rounds
- *   start at another point of the rotation, so the order is calibrated from real proposers
- *   (roundview.ts) instead of trusted as is.
+ * - slot(t) = ⌊(t − epoch) / blockTime⌋; a block's timestamp is the start of its slot;
+ * - a round is N = 53 consecutive slots: round(s) = 1 + ⌊s / N⌋ (genesis is slot 0 of round 1);
+ * - the producer of slot s is order[s mod N], where the order is a Durstenfeld shuffle of the
+ *   round's seated validators (in rank order) drawn from SHA-256 of the round number;
+ * - every seated validator has exactly one slot per round; an empty slot is a missed slot and is
+ *   never filled.
+ *
+ * So the whole round is known from its seated list: one /round/validators call per round (about 7
+ * minutes), and the next round's order can even be drawn before its first block from the current
+ * seated list (votes rarely change the seats; the first block of the round confirms it).
  */
 import type { Priority } from "./api";
-import { get } from "./api";
-import { load, save } from "./storage";
-import { STORE } from "./site";
+import { relay } from "./api";
+import { sha256 } from "./sha256";
 
-/** Mainsail testnet constants (/node/configuration: blockTime 8000, roundValidators 53). */
+/** Testnet constants (/network/configuration: epoch 2026-12-11T18:00:00Z, blockTime 8, activeValidators 53). */
 export const chain = {
   blocktime: 8,
   activeDelegates: 53,
-  /** height of the genesis block (set by initChain) */
-  genesis: 0,
-} as const as { blocktime: number; activeDelegates: number; genesis: number };
+  epochMs: Date.UTC(2026, 11, 11, 18, 0, 0),
+  /** reward tiers by seated rank (10 + 11 + 11 + 11 + 10 seats), base units; set from the configuration */
+  rewardTiers: ["0", "0", "0", "0", "0"] as string[],
+  /** height from which the next milestone applies (rewards start), 0 when none is announced */
+  nextMilestone: 32437,
+};
 
-export const roundOf = (height: number) => Math.floor((height - chain.genesis - 1) / chain.activeDelegates) + 1;
-export const roundStart = (round: number) => chain.genesis + 1 + (round - 1) * chain.activeDelegates;
+export const slotMs = (slot: number) => chain.epochMs + slot * chain.blocktime * 1000;
+/** Slot of a time (ms); fractional when `exact` (to place "now" inside a slot). */
+export const slotOf = (ms: number, exact = false) => {
+  const s = (ms - chain.epochMs) / (chain.blocktime * 1000);
+  return exact ? s : Math.floor(s);
+};
+export const roundOfSlot = (slot: number) => 1 + Math.floor(slot / chain.activeDelegates);
+export const roundFirstSlot = (round: number) => (round - 1) * chain.activeDelegates;
 
-/**
- * When a block proposed in consensus round r is timestamped, measured from the previous block's
- * timestamp (testnet, 6,000 blocks, Dec 2026: round 0 8.00 s always, round 1 16.6 s, round 2
- * 29.2 s, round 3 45.8 s, each within ~0.2 s; rare outliers a few seconds later). Every extra
- * round takes 4 s longer than the one before: +8.6, +12.6, +16.6 s.
- */
-export const roundArrivalMs = (r: number) => 8000 + 8600 * r + 2000 * r * Math.max(0, r - 1);
-/**
- * How long after roundArrivalMs(r) a block of round r can still show up before the turn counts as
- * passed: RPC nodes show a block 1.2-3 s after its timestamp (a lagging one up to ~3.5 s), plus a
- * little for the rare later block in rounds 1+. Until then the turn is "proposing", not yet passed.
- */
-export const roundGraceMs = (r: number) => (r === 0 ? 3500 : 4000);
-
-let initing: Promise<void> | null = null;
-/** Read the genesis height (cached: it never changes). */
-export function initChain(priority: Priority = "interactive"): Promise<void> {
-  if (chain.genesis) return Promise.resolve();
-  const key = `${STORE}:genesis`;
-  const cached = load<number>(key);
-  if (cached) {
-    chain.genesis = cached;
-    return Promise.resolve();
-  }
-  initing ??= get("/blocks?limit=1&orderBy=number:asc", priority)
-    .then((body) => {
-      const h = Number(body.data?.[0]?.number);
-      if (!h) throw new Error("Could not read the first block");
-      chain.genesis = h;
-      save(key, h);
-    })
-    .finally(() => (initing = null));
-  return initing;
+/** The reward tier of a seated rank (1-based): ranks 1-10, 11-21, 22-32, 33-43, 44-53. */
+export function tierOf(rank: number): number {
+  if (rank <= 10) return 0;
+  if (rank <= 21) return 1;
+  if (rank <= 32) return 2;
+  if (rank <= 43) return 3;
+  return 4;
 }
-
-const orderCache = new Map<number, Promise<string[]>>();
-const storeKey = `${STORE}:rounds`;
-const KEEP_ROUNDS = 250;
-
-function remember(rounds: [number, string[]][]) {
-  const all = load<Record<string, string[]>>(storeKey) ?? {};
-  for (const [round, list] of rounds) {
-    if (!orderCache.has(round)) orderCache.set(round, Promise.resolve(list));
-    all[round] = list;
-  }
-  const keys = Object.keys(all).map(Number).sort((a, b) => b - a);
-  for (const k of keys.slice(KEEP_ROUNDS)) delete all[k];
-  save(storeKey, all);
-}
+export const rewardOfRank = (rank: number) => BigInt(chain.rewardTiers[tierOf(rank)] ?? "0");
 
 /**
- * Validators of `round` in the API's proposal order (addresses). Immutable once the round exists,
- * so cached (memory + localStorage for the last 250 rounds). `latest` (the newest round there is)
- * lets a miss fetch the whole /rounds page around it: 100 rounds per request instead of one.
+ * The forging order of `round`: `seated` (in rank order, rank 1 first) shuffled by the stream
+ * SHA-256(round), SHA-256(that), … read as little-endian u32 words, with rejection sampling.
  */
-export function roundOrder(round: number, priority: Priority = "interactive", latest = 0): Promise<string[]> {
-  const hit = orderCache.get(round);
-  if (hit) return hit;
-  const stored = load<Record<string, string[]>>(storeKey)?.[round];
-  if (stored) {
-    const p = Promise.resolve(stored);
-    orderCache.set(round, p);
-    return p;
-  }
-  const one = () =>
-    get(`/rounds/${round}`, priority).then((body) => {
-      const list = (body.data?.validators ?? []) as string[];
-      if (list.length !== chain.activeDelegates) throw new Error(`Round ${round} is not available yet`);
-      return list;
-    });
-  const p = (async () => {
-    if (latest > round + 1) {
-      // newest first, 100 per page
-      const page = Math.floor((latest - round) / 100) + 1;
-      const body = await get(`/rounds?limit=100&page=${page}`, priority);
-      const rows = (body.data ?? []) as { round: string; validators: string[] }[];
-      remember(rows.filter((r) => r.validators?.length === chain.activeDelegates).map((r) => [Number(r.round), r.validators]));
-      const found = rows.find((r) => Number(r.round) === round);
-      if (found) return found.validators;
+export function forgingOrder<T>(round: number, seated: T[]): T[] {
+  const out = [...seated];
+  let block = sha256(new TextEncoder().encode(String(round)));
+  let pos = 0;
+  const word = () => {
+    if (pos === 32) {
+      block = sha256(block);
+      pos = 0;
     }
-    const list = await one();
-    remember([[round, list]]);
-    return list;
-  })();
-  p.catch(() => orderCache.delete(round));
-  orderCache.set(round, p);
-  return p;
+    const w = (block[pos] | (block[pos + 1] << 8) | (block[pos + 2] << 16) | (block[pos + 3] << 24)) >>> 0;
+    pos += 4;
+    return w;
+  };
+  const draw = (b: number) => {
+    const limit = 2 ** 32 - (2 ** 32 % b);
+    for (;;) {
+      const r = word();
+      if (r < limit) return r % b;
+    }
+  };
+  for (let i = out.length - 1; i >= 1; i--) {
+    const j = draw(i + 1);
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+/** A seated validator of a round, as /round/validators lists it. */
+export interface Seat {
+  rank: number;
+  name: string;
+  address: string;
+  /** vote weight at the round's start (base units) */
+  votes: string;
+}
+
+/** A round: its seated validators by rank, and the forging order (addresses by slot index). */
+export interface RoundOrder {
+  round: number;
+  seats: Seat[];
+  /** order[i] produces slot firstSlot + i */
+  order: string[];
+  /** height of the block that opened the round (0 while none did) */
+  firstHeight: number;
+  /** true when read from the relay, false when drawn ahead from the previous round's seats */
+  confirmed: boolean;
+}
+
+const cache = new Map<number, RoundOrder>();
+
+/** Round order from seats in rank order (drawn locally). */
+export function orderFromSeats(round: number, seats: Seat[], confirmed: boolean, firstHeight = 0): RoundOrder {
+  const r: RoundOrder = { round, seats, order: forgingOrder(round, seats).map((s) => s.address), firstHeight, confirmed };
+  return r;
+}
+
+/**
+ * The relay's current round: its seats in rank order. The relay holds the current round only;
+ * the forging_position it reports is checked against the local shuffle (a mismatch means the
+ * shuffle rules changed: the relay's order is used then).
+ */
+export async function currentRound(priority: Priority = "live"): Promise<RoundOrder> {
+  const r = await relay("/round/validators", {}, priority);
+  const seats: Seat[] = ((r.validators ?? []) as any[])
+    .map((v) => ({ rank: Number(v.rank), name: String(v.name), address: String(v.address), votes: String(v.vote_weight ?? "0"), pos: Number(v.forging_position) }))
+    .sort((a, b) => a.rank - b.rank);
+  const round = Number(r.round);
+  const ro = orderFromSeats(round, seats, true, Number(r.first_height ?? 0));
+  const relayOrder: string[] = [];
+  for (const s of seats as (Seat & { pos: number })[]) relayOrder[s.pos] = s.address;
+  if (relayOrder.length === ro.order.length && relayOrder.some((a, i) => a !== ro.order[i])) {
+    console.warn(`Round ${round}: the local shuffle differs from the relay's order; using the relay's`);
+    ro.order = relayOrder;
+  }
+  cache.set(round, ro);
+  for (const k of cache.keys()) if (k < round - 3) cache.delete(k);
+  return ro;
+}
+
+export const cachedRound = (round: number) => cache.get(round);
+export function rememberRound(r: RoundOrder) {
+  const old = cache.get(r.round);
+  if (!old || !old.confirmed || r.confirmed) cache.set(r.round, r);
+}
+
+/** Read the reward tiers and the next milestone from /network/configuration (once per visit). */
+export async function loadConfiguration(priority: Priority = "background") {
+  const c = await relay("/network/configuration", {}, priority);
+  const m = c.milestone ?? {};
+  if (Array.isArray(m["reward.tiers"]) && m["reward.tiers"].length === 5) chain.rewardTiers = m["reward.tiers"].map(String);
+  if (m.blockTime) chain.blocktime = Number(m.blockTime);
+  if (m.activeValidators) chain.activeDelegates = Number(m.activeValidators);
+  if (c.epoch_unix) chain.epochMs = Number(c.epoch_unix) * 1000;
+  chain.nextMilestone = Number(c.next_milestone?.height ?? 0);
 }

@@ -2,7 +2,6 @@
   import Sym from "./Sym.svelte";
   import Addr from "./Addr.svelte";
   import { live } from "../lib/live.svelte";
-  import { delegateByPk } from "../lib/delegates.svelte";
   import { ago, agoShort, arkCompact, formatInt, shortAddress } from "../lib/format";
   import { txAmount, txAmountFor, txTypeName, txVotes } from "../lib/txinfo";
   import type { Transaction } from "../lib/types";
@@ -10,8 +9,8 @@
   let { txs, me = "", showBlock = true, flashNew = false }: { txs: Transaction[]; me?: string; showBlock?: boolean; flashNew?: boolean } = $props();
 
   function recipients(t: Transaction): string[] {
-    if (t.typeGroup === 1 && t.type === 6) return (t.asset?.payments ?? []).map((p: any) => p.recipientId);
-    return t.recipient ? [t.recipient] : [];
+    const others = [...new Set(t.credits.filter((c) => c.address !== t.sender).map((c) => c.address))];
+    return t.recipient ? [t.recipient] : others;
   }
 </script>
 
@@ -38,11 +37,10 @@
           <td class="muted t-age">{#if t.timestamp}<span class="wide-only">{ago(t.timestamp.unix, live.now)}</span><span class="narrow-only">{agoShort(t.timestamp.unix, live.now)}</span>{:else}<span class="faint">–</span>{/if}</td>
           <td class="t-type">
             <span class="trunc" style="--trunc:230px">{txTypeName(t)}
-            {#if t.typeGroup === 1 && t.type === 3}
-              {#each txVotes(t) as v}
-                {#if v.publicKey}<span class="vote" class:red={v.sign === "-"} class:green={v.sign === "+"}>{v.sign}{delegateByPk(v.publicKey)?.username ?? shortAddress(v.publicKey, 4)}</span>{/if}
-              {/each}
-            {/if}{#if t.failed}<span class="vote red" title={t.error ? `Reverted: ${t.error}` : "Reverted (the fee was still paid)"}>failed</span>{/if}</span>
+            {#if t.typeName === "VOTE"}
+              {@const v = txVotes(t)}
+              {#if v.length}<span class="vote green" title={v.map((x) => `${x.validator} ${x.basisPoints / 100}%`).join(", ")}>{v.length} validators</span>{/if}
+            {/if}{#if t.asset}<span class="vote" title={t.asset.id}>{t.asset.symbol}</span>{/if}</span>
           </td>
           <td class="t-from"><span class="trunc" style="--trunc:150px"><Addr address={t.sender} self={me} /></span></td>
           <td class="t-to"><span class="trunc" style="--trunc:150px">

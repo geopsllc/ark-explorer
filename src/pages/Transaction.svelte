@@ -3,56 +3,60 @@
   import Addr from "../components/Addr.svelte";
   import Amount from "../components/Amount.svelte";
   import Copy from "../components/Copy.svelte";
-  import { ApiError, get } from "../lib/api";
-  import { attachHeights } from "../lib/heights";
+  import { indexer, notFound, relay } from "../lib/api";
+  import { attachTimes } from "../lib/blocktimes";
   import { live, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
-  import { delegateByPk } from "../lib/delegates.svelte";
+  import { delegateByName } from "../lib/delegates.svelte";
   import { ago, formatDate, formatInt } from "../lib/format";
-  import { txAmount, txTypeName, txVotes } from "../lib/txinfo";
-  import { mapTx } from "../lib/ms";
-  import { POOL_API } from "../lib/site";
+  import { txTypeName, txVotes } from "../lib/txinfo";
+  import { mapTx } from "../lib/ice";
 
   let { id }: { id: string } = $props();
 
   const l = loader(async (signal) => {
-    try {
-      const t = mapTx((await get(`/transactions/${id}`, "interactive", signal)).data);
-      await attachHeights([t], signal);
+    const hash = id.toLowerCase();
+    const r = await indexer("/search/transactions", { transaction_identifier: { hash }, limit: 1 }, "interactive", signal);
+    const e = (r.transactions ?? [])[0];
+    if (e) {
+      const t = mapTx(e.transaction, e.block_identifier?.hash, Number(e.block_identifier?.index));
+      await attachTimes([t], signal);
       return { tx: t, pending: false };
-    } catch (e) {
-      if (!(e instanceof ApiError) || e.status !== 404) throw e;
-      // not in a block yet: maybe in the pool
-      const t = mapTx((await get(`${POOL_API}/transactions/unconfirmed/${id}`, "interactive", signal)).data);
-      return { tx: t, pending: true };
+    }
+    // not in a block yet: maybe in the pool
+    try {
+      const p = await relay("/mempool/transaction", { transaction_identifier: { hash } }, "interactive", signal);
+      return { tx: mapTx(p.transaction, "", undefined), pending: true };
+    } catch (err) {
+      if (notFound(err)) throw new Error("Not found");
+      throw err;
     }
   });
   l.run();
   onDestroy(() => l.destroy());
   // pending -> confirmed
   const off = onNewBlocks((_b, txs) => {
-    if (l.state.data?.pending && txs.some((t) => t.id === id)) l.run(true);
+    if (l.state.data?.pending && txs.some((t) => t.id === id.toLowerCase())) l.run(true);
   });
   onDestroy(off);
 
   const t = $derived(l.state.data?.tx);
   const pending = $derived(l.state.data?.pending);
   const confirmations = $derived(t?.height && live.tip ? Math.max(1, live.tip.height - t.height + 1) : (t?.confirmations ?? 0));
-  const payments = $derived((t?.asset?.payments ?? []) as { amount: string; recipientId: string }[]);
-  const knownAssets = new Set(["payments", "votes", "username", "token"]);
-  const gwei = (wei: string) => (Number(BigInt(wei || "0")) / 1e9).toLocaleString("en-US", { maximumFractionDigits: 3 });
-  const otherAsset = $derived(t?.asset ? Object.fromEntries(Object.entries(t.asset).filter(([k]) => !knownAssets.has(k))) : {});
+  /** credits to others (transfers: the outputs) */
+  const outputs = $derived(t ? t.credits.filter((c) => c.address !== t.sender) : []);
+  const votes = $derived(t?.typeName === "VOTE" ? txVotes(t) : []);
+  const bodyExtra = $derived(t?.body && !["TRANSFER", "VOTE"].includes(t.typeName) ? t.body : null);
 </script>
 
 <div class="page">
   <div class="page-head">
     <div>
       <h1>{t ? txTypeName(t) : "Transaction"}</h1>
-      {#if t}<p>{pending ? "Waiting for a block" : `Confirmed ${ago(t.timestamp.unix, live.now)}`}</p>{/if}
+      {#if t}<p>{pending ? "Waiting for a block" : t.timestamp ? `Confirmed ${ago(t.timestamp.unix, live.now)}` : "Confirmed"}</p>{/if}
     </div>
     {#if t}
       {#if pending}<span class="pill warn"><span class="dot pulse"></span>Pending</span>
-      {:else if t.failed}<span class="pill red" title="The call reverted: nothing moved, but the fee was paid">Failed · {formatInt(confirmations)} confirmations</span>
       {:else}<span class="pill green">{formatInt(confirmations)} confirmations</span>{/if}
     {/if}
   </div>
@@ -78,88 +82,73 @@
         <div>{txTypeName(t)}</div>
         <div class="k">From</div>
         <div><Addr address={t.sender} full /></div>
-        {#if payments.length}
+        {#if outputs.length > 1}
           <div class="k">Recipients</div>
-          <div>{payments.length} payments, total <Amount value={txAmount(t)} /></div>
-        {:else if t.recipient && !(t.typeGroup === 1 && t.type === 3)}
+          <div>{outputs.length} outputs, total <Amount value={t.amount} /></div>
+        {:else if outputs.length === 1}
+          <div class="k">To</div>
+          <div><Addr address={outputs[0].address} full /></div>
+        {:else if t.recipient}
           <div class="k">To</div>
           <div><Addr address={t.recipient} full /></div>
         {/if}
-        {#if t.deployedContract}
-          <div class="k">Contract created</div>
-          <div><Addr address={t.deployedContract} full /></div>
-        {/if}
-        {#if t.asset?.username}
-          <div class="k">Username</div>
-          <div>{t.asset.username}</div>
-        {/if}
-        {#if t.asset?.token}
-          <div class="k">{t.asset.token.spender ? "Spender" : "Token recipient"}</div>
-          <div><Addr address={t.asset.token.spender ?? t.asset.token.to} full /> <span class="faint">({t.asset.token.value} token base units)</span></div>
-        {/if}
         {#if !pending}
           <div class="k">Status</div>
-          <div>{#if t.failed}<span class="red">Failed</span>{#if t.error} <span class="faint">({t.error})</span>{/if}{:else}<span class="green">Success</span>{/if}</div>
+          <div><span class="green">Success</span></div>
         {/if}
-        {#if t.typeGroup === 1 && t.type === 3}
+        {#if t.typeName === "VOTE"}
           <div class="k">Votes</div>
           <div>
-            {#each txVotes(t) as v}
-              {@const d = delegateByPk(v.publicKey)}
-              <span class="pill" class:green={v.sign === "+"} class:red={v.sign === "-"} style="margin-right:6px">
-                {v.sign === "+" ? "Vote" : "Unvote"}
-                {#if d}<a href="#/wallet/{d.address}">{d.username}</a>{:else if v.publicKey}<a class="mono" href="#/wallet/{v.publicKey}">{v.publicKey}</a>{/if}
+            {#if !votes.length}<span class="pill red">Vote withdrawn</span>{/if}
+            {#each votes as v}
+              {@const d = delegateByName(v.validator)}
+              <span class="pill green" style="margin:0 6px 6px 0">
+                {#if d}<a href="#/wallet/{d.address}">{v.validator}</a>{:else}{v.validator}{/if}
+                <span class="faint">{v.basisPoints / 100}%</span>
               </span>
             {/each}
           </div>
         {/if}
-        {#if !payments.length}
+        {#if t.asset}
+          <div class="k">Asset</div>
+          <div class="num">{t.asset.amount} <span class="faint">base units of</span> {t.asset.symbol} <span class="mono faint break">({t.asset.id})</span></div>
+        {:else}
           <div class="k">Amount</div>
           <div><Amount value={t.amount} /></div>
         {/if}
         <div class="k">Fee</div>
         <div><Amount value={t.fee} decimals={18} /></div>
-        <div class="k">Gas</div>
-        <div>{formatInt(t.gasUsed)} used of {formatInt(Number(t.gas))} <span class="faint">· price {gwei(t.gasPrice)} gwei</span></div>
         {#if t.vendorField}
           <div class="k">Memo</div>
           <div class="break">{t.vendorField}</div>
         {/if}
         <div class="k">Nonce</div>
         <div>{t.nonce}</div>
-        <div class="k">Sender public key</div>
-        <div class="mono break faint">{t.senderPublicKey}</div>
-        <div class="k">Signature</div>
-        <div class="mono break faint">{t.signature}</div>
-        {#if t.legacySecondSignature}
-          <div class="k">Second signature</div>
-          <div class="mono break faint">{t.legacySecondSignature} <span class="faint">(legacy, from ARK Core)</span></div>
+        {#if t.size}
+          <div class="k">Size</div>
+          <div>{formatInt(t.size)} bytes</div>
         {/if}
-        {#if t.data && !(t.vendorField && !(t.typeGroup === 1 && t.type === 6))}
-          <div class="k">Data</div>
-          <div class="mono break faint data">0x{t.data}</div>
+        {#if t.witness?.length}
+          <div class="k">Signed by</div>
+          <div class="faint">{#each t.witness as w, i}{#if i}<br />{/if}{w.key_id ? "account key" : `member ${w.member}`} · ML-DSA-65 · {formatInt(w.signature_length)} bytes{#if w.key_id} <span class="mono break">({w.key_id})</span>{/if}{/each}</div>
         {/if}
-        {#if t.signatures?.length}
-          <div class="k">Signatures</div>
-          <div class="mono break faint">{t.signatures.join("\n")}</div>
-        {/if}
-        {#if Object.keys(otherAsset).length}
-          <div class="k">Asset</div>
-          <div><pre class="mono">{JSON.stringify(otherAsset, null, 2)}</pre></div>
+        {#if bodyExtra}
+          <div class="k">Details</div>
+          <div><pre class="mono">{JSON.stringify(bodyExtra, null, 2)}</pre></div>
         {/if}
       </div>
     </div>
 
-    {#if payments.length}
-      <h2 style="margin:24px 0 12px">Payments</h2>
+    {#if outputs.length > 1}
+      <h2 style="margin:24px 0 12px">Outputs</h2>
       <div class="card table-wrap">
         <table>
           <thead><tr><th>#</th><th>Recipient</th><th class="right">Amount</th></tr></thead>
           <tbody>
-            {#each payments as p, i}
+            {#each outputs as p, i}
               <tr>
                 <td class="faint">{i + 1}</td>
-                <td><Addr address={p.recipientId} full /></td>
+                <td><Addr address={p.address} full /></td>
                 <td class="right"><Amount value={p.amount} /></td>
               </tr>
             {/each}
@@ -169,12 +158,7 @@
     {/if}
   {/if}
 </div>
-
 <style>
-  .data {
-    max-height: 12em;
-    overflow: auto;
-  }
   pre {
     margin: 0;
     white-space: pre-wrap;

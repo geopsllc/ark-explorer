@@ -1,4 +1,4 @@
-/** Amounts are in wei: 18 decimals (Mainsail is an EVM chain). */
+/** Amounts are in base units: ROOT has 18 decimals. */
 export const DECIMALS = 18;
 export const ARKTOSHI = 10n ** BigInt(DECIMALS);
 
@@ -6,7 +6,7 @@ function group(int: string): string {
   return int.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
-/** Format a wei amount as a decimal TARK string (at most `maxDecimals` decimals, cut, not rounded). */
+/** Format a base-unit amount as a decimal ROOT string (at most `maxDecimals` decimals, cut, not rounded). */
 export function formatArk(value: string | bigint | null | undefined, maxDecimals = 8, minDecimals = 2): string {
   if (value === null || value === undefined || value === "") return "0";
   let v = typeof value === "bigint" ? value : BigInt(value);

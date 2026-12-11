@@ -1,4 +1,4 @@
-/** unix in seconds (fractional: Mainsail has millisecond timestamps); epoch is unused on Mainsail */
+/** unix in seconds (fractional allowed); epoch is unused on IceRoot */
 export interface Timestamp {
   epoch: number;
   unix: number;
@@ -7,97 +7,105 @@ export interface Timestamp {
 
 export interface Block {
   id: string;
-  version: number;
   height: number;
   previous: string;
-  forged: { reward: string; fee: string; amount: string; total: string };
+  /** amounts in base units (18 decimals): reward, fee, total (reward + fee), burned fees, the forger's payout */
+  forged: { reward: string; fee: string; amount: string; total: string; burned?: string; payout?: string };
   payload: { hash: string; length: number };
   generator: { username?: string; address: string; publicKey: string };
-  signature: string;
   confirmations: number;
   transactions: number;
   timestamp: Timestamp;
-  /** Mainsail consensus round the block was proposed in: 0, or the number of proposers before it that missed */
+  /** the block's round (rounds are 53 slots long) */
   round: number;
-  gasUsed: number;
-  /** bitmask (decimal string) of the validators that signed the commit */
-  validatorSet?: string;
+  /** the block's slot: whole block times since the network epoch */
+  slot: number;
+  /** extra header fields when the block was read whole (/block) */
+  size?: number;
+  finalized?: boolean;
+  headerVersion?: number;
+  roots?: { payload: string; witness: string; economics: string };
+}
+
+/** One balance change of a transaction (a Mesh operation). */
+export interface Operation {
+  type: string;
+  address: string;
+  /** signed change in base units; absent for operations that move nothing */
+  amount?: string;
+  symbol?: string;
+  decimals?: number;
+  assetId?: string;
 }
 
 export interface Transaction {
   id: string;
   blockId: string;
-  version: number;
-  type: number;
+  /** the operation's name, e.g. TRANSFER, VOTE (BLOCK for a block's rewards and donations) */
+  typeName: string;
   typeGroup: number;
+  type: number;
+  /** ROOT moved to others (base units): transfers to other accounts */
   amount: string;
   fee: string;
   sender: string;
-  senderPublicKey: string;
+  /** the one recipient of a single transfer */
   recipient?: string;
-  signature: string;
-  signatures?: string[];
-  secondSignature?: string;
+  /** every credit of the transaction (transfers, rewards, donations) */
+  credits: { address: string; amount: string; kind: string }[];
   vendorField?: string;
-  asset?: any;
+  /** the operation's body as the API shows it (view form) */
+  body?: any;
+  ops: Operation[];
+  /** a non-ROOT asset moved by the transaction */
+  asset?: { id: string; symbol: string; decimals: number; amount: string };
   confirmations: number;
-  timestamp: Timestamp;
+  timestamp?: Timestamp;
   nonce: string;
-  /** derived: tip height at fetch time - confirmations + 1 */
   height?: number;
-  // ---- Mainsail (EVM) fields ----
-  /** call data, hex without 0x ("" for a plain transfer) */
-  data: string;
-  gas: string;
-  gasPrice: string;
-  gasUsed: number;
-  /** the transaction ran but reverted (it still pays its fee) */
-  failed: boolean;
-  /** decoded revert reason, when the API knows it */
-  error?: string;
-  /** address created by a contract deployment */
-  deployedContract?: string;
-  /** legacy second signature carried over from ARK Core */
-  legacySecondSignature?: string;
+  size?: number;
+  position?: number;
+  /** witness entries (signers) */
+  witness?: { member: number; scheme: number; signature_length: number; key_id?: string }[];
 }
 
 export interface Delegate {
   username: string;
   address: string;
+  /** the key the explorer indexes validators by: the address (blocks and missed slots name it) */
   publicKey: string;
+  /** vote weight in base units, at the latest round snapshot */
   votes: string;
   rank: number;
   isResigned: boolean;
+  status: string;
   blocks: { produced: number; last?: { id: string; height: number; timestamp: Timestamp } };
-  production: { approval: number };
+  /** 30-day production (the indexer's): forged / assigned slots */
+  production: { approval: number; forged?: number; assigned?: number };
   forged: { fees: string; rewards: string; total: string };
-  /** voter count straight from the API (Mainsail keeps it per validator) */
   voters?: number;
-  /** BLS public key the validator signs blocks with */
-  blsPublicKey?: string;
+  registrationHeight?: number;
+  seated?: boolean;
+  /** share of its own vote weight the validator funds itself (basis points) */
+  selfFundedBp?: number;
 }
 
 export interface Wallet {
   address: string;
-  publicKey?: string | null;
   balance: string;
   nonce: string;
-  attributes: {
-    secondPublicKey?: string;
-    vote?: string;
-    delegate?: {
-      username: string;
-      voteBalance: string;
-      forgedFees: string;
-      forgedRewards: string;
-      producedBlocks: number;
-      rank?: number;
-      resigned?: boolean;
-      lastBlock?: { height: number; timestamp: number; id: string };
-    };
-    multiSignature?: { min: number; publicKeys: string[] };
-    [k: string]: any;
-  };
+  exists: boolean;
+  /** the name the account holds */
+  name?: string;
+  /** the account's vote: validators with basis points */
+  votes: { validator: string; basisPoints: number }[];
+  validator?: { name: string; status: string };
+  /** none, key, key_and_second or multisig */
+  auth: string;
+  multisig?: { threshold: number; members: number };
+  /** other assets held */
+  assets: { id: string; symbol: string; decimals: number; balance: string }[];
+  locks?: { asRecipient: number; asSender: number };
 }
 
 export interface Paged<T> {

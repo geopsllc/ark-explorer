@@ -1,10 +1,7 @@
 /**
- * Named addresses that are not validators. On Mainsail these are the protocol's own contracts
- * (votes, multipayments and usernames are calls to them); ARK's known-wallets list only covers
- * Core mainnet addresses, so there is nothing to fetch.
+ * Named addresses that are not validators: the protocol's donation addresses (every block's
+ * reward pays 5% to each, /network/configuration `donations`).
  */
-import { CONSENSUS, MULTIPAYMENT, USERNAMES } from "./ms";
-
 export type KnownType = "exchange" | "team" | "contract";
 export interface KnownWallet {
   address: string;
@@ -14,14 +11,12 @@ export interface KnownWallet {
 
 export const known = $state({
   list: [
-    { address: CONSENSUS, name: "Consensus contract", type: "contract" },
-    { address: MULTIPAYMENT, name: "Multipayment contract", type: "contract" },
-    { address: USERNAMES, name: "Usernames contract", type: "contract" },
+    { address: "tice1pasmy4t9zzaw4az9wnws69ryzzu3g8lmw8vx6z5v05529caccuyqs4w0gz", name: "Donation address 1", type: "contract" },
+    { address: "tice1m9wm88uw5g7g9dxxr3yyqm2r6rxc455ed35ns72r8xenuj2srspscu45ls", name: "Donation address 2", type: "contract" },
   ] as KnownWallet[],
 });
-const byAddress = new Map(known.list.map((k) => [k.address.toLowerCase(), k]));
+const byAddress = new Map(known.list.map((k) => [k.address, k]));
 
-/** The known wallet at `address`, if any (any letter case). */
 export function knownWallet(address: string | undefined | null): KnownWallet | undefined {
   return address ? byAddress.get(address.toLowerCase()) : undefined;
 }
@@ -31,8 +26,7 @@ export function knownByName(name: string): KnownWallet | undefined {
   return known.list.find((k) => k.name.toLowerCase() === n);
 }
 
-/** Kept for App.svelte: nothing to load on Mainsail. */
+/** Kept for App.svelte: nothing to load. */
 export function startKnown() {}
 
-/** Label for a known wallet's kind. */
-export const knownLabel = (k: KnownWallet) => (k.type === "team" ? "ARK team" : k.type === "contract" ? "contract" : "exchange");
+export const knownLabel = (k: KnownWallet) => (k.type === "contract" ? "protocol" : k.type === "team" ? "team" : "exchange");

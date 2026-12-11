@@ -1,30 +1,31 @@
 /**
- * Validator directory, voter counts and missed-block tracking.
+ * Validator directory and missed-slot tracking, for the fewest requests.
  *
- * Request plan (the public API allows 200 requests/min per IP):
- * - Directory: /validators, 2 pages of 100 (the testnet has ~100 validators). Page 1 is loaded
- *   first and refreshed once per round; the rest loads in the background and refreshes every
- *   30 min. Produced blocks and last block are updated locally from live blocks, so they are exact
- *   between refreshes. Voter counts come with the directory (Mainsail keeps them per validator).
- * - Missed blocks: every block says which consensus round it was proposed in, and round r > 0
- *   means the proposers of rounds 0…r-1 missed; the round's proposal order says who they were
- *   (roundview.ts missedBefore). The last MISSED_WINDOW_HOURS (24) are scanned once, 100 blocks
- *   per request, 4 requests at a time (plus one /rounds page per 100 rounds): ~110 requests, a
- *   few seconds, since the testnet REST API has no enforced limit. Then it is kept current from
- *   live blocks and cached, so a returning visitor only scans what is new.
+ * - Directory: the indexer's /validator/snapshot lists every registered validator in one request
+ *   (rank, seat, vote weight, voters, status, and its 30-day production: forged / assigned
+ *   slots). Read on start (a cached copy shows at once) and every 30 minutes. Between those, the
+ *   seated validators' ranks and votes come with each round's /round/validators, which the round
+ *   view reads anyway (no extra request), and produced blocks and the last block are counted from
+ *   live blocks.
+ * - Last block: from the latest 100 blocks (every forging validator has one in them: each has one
+ *   slot per 53). A seated validator without one is looked up once (/search/blocks by validator).
+ * - Missed slots: the indexer's /search/missed-slots for the last 24 hours (100 per request, a
+ *   handful at most), cached, then kept current locally: the slots between two consecutive blocks
+ *   are missed, and the round's order says whose they were. A returning visitor reads only what
+ *   is new (min_block).
  *
- * Validators are keyed by address (lower case): blocks name their proposer by address and votes
- * name the validator's address. `Delegate.publicKey` holds the address too (see ms.ts).
+ * Validators are keyed by address: blocks and missed slots name the producer's address, votes name
+ * the validator's name. `Delegate.publicKey` holds the address too (see ice.ts).
  */
-import { get } from "./api";
+import { indexer } from "./api";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
-import { chain, roundOf, roundOrder } from "./chain";
-import { healthFromStreak, missedBefore } from "./roundview";
+import { cachedRound, chain, roundFirstSlot, roundOfSlot, slotOf } from "./chain";
+import { healthFromStreak, slotStatus } from "./roundview";
 import { live, nowMs, onNewBlocks } from "./live.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
-import { mapBlock, mapValidator } from "./ms";
-import type { Block, Delegate } from "./types";
+import { mapSnapshotValidator, mapSummary } from "./ice";
+import type { Delegate } from "./types";
 
 const DIRECTORY_TTL = 30 * 60_000;
 
@@ -37,32 +38,26 @@ export const dir = $state({
 });
 
 const byPk = new Map<string, Delegate>();
-const byAddress = new Map<string, Delegate>();
 const byName = new Map<string, Delegate>();
 
-/** By address (the key validators have on Mainsail; any letter case). */
+/** By address (the key validators have here). */
 export const delegateByPk = (pk: string | undefined | null) => (pk ? byPk.get(pk.toLowerCase()) : undefined);
-export const delegateByAddress = (a: string | undefined | null) => (a ? byAddress.get(a.toLowerCase()) : undefined);
+export const delegateByAddress = delegateByPk;
 export const delegateByName = (n: string) => byName.get(n.toLowerCase());
-/**
- * Display name for an address: the validator's name, else a known wallet's (exchange or team).
- * Reads `dir.version` so templates re-render.
- */
+/** Display name for an address: the validator's name, else a known wallet's. Reads `dir.version` so templates re-render. */
 export function nameOf(address: string | undefined | null): string | undefined {
   void dir.version;
-  return delegateByAddress(address)?.username ?? knownWallet(address)?.name;
+  return delegateByPk(address)?.username ?? knownWallet(address)?.name;
 }
 
 const dirKey = () => `${STORE}:validators`;
 
 function index() {
   byPk.clear();
-  byAddress.clear();
   byName.clear();
   const voters: Record<string, number> = {};
   for (const d of dir.list) {
-    byPk.set(d.publicKey.toLowerCase(), d);
-    byAddress.set(d.address.toLowerCase(), d);
+    byPk.set(d.address.toLowerCase(), d);
     byName.set(d.username.toLowerCase(), d);
     if (typeof d.voters === "number") voters[d.publicKey] = d.voters;
   }
@@ -70,19 +65,19 @@ function index() {
   dir.version++;
 }
 
+const sortList = (list: Delegate[]) =>
+  list.sort((a, b) => Number(a.isResigned) - Number(b.isResigned) || (a.rank || 1e9) - (b.rank || 1e9) || a.username.localeCompare(b.username));
+
 function merge(rows: Delegate[]) {
   const map = new Map(dir.list.map((d) => [d.publicKey, d]));
   for (const r of rows) {
     const old = map.get(r.publicKey);
-    // keep a locally newer last block (from live blocks) over a slightly stale API row
-    if (old?.blocks.last && r.blocks.last && old.blocks.last.height > r.blocks.last.height) {
-      r.blocks = old.blocks;
-    }
+    if (old?.blocks.last && (!r.blocks.last || old.blocks.last.height > r.blocks.last.height)) r.blocks.last = old.blocks.last;
+    // live blocks counted since the snapshot was read
+    if (old && old.blocks.produced > r.blocks.produced && !r.production.assigned) r.blocks.produced = old.blocks.produced;
     map.set(r.publicKey, r);
   }
-  dir.list = [...map.values()].sort(
-    (a, b) => Number(a.isResigned) - Number(b.isResigned) || (a.rank || 1e9) - (b.rank || 1e9) || a.username.localeCompare(b.username),
-  );
+  dir.list = sortList([...map.values()]);
   index();
 }
 
@@ -90,41 +85,57 @@ function persist() {
   save(dirKey(), { at: Date.now(), complete: dir.complete, list: $state.snapshot(dir.list) });
 }
 
-async function loadPage(page: number, priority: "interactive" | "background"): Promise<number> {
-  const body = await get(`/validators?page=${page}&limit=100`, priority);
-  const rows = (body.data as any[]).map(mapValidator);
+async function loadAll(priority: "interactive" | "background") {
+  const rows: Delegate[] = [];
+  let block: number | undefined;
+  for (let offset = 0; offset < 5000; ) {
+    const r = await indexer("/validator/snapshot", { offset, limit: 100, ...(block ? { block_identifier: { index: block } } : {}) }, priority);
+    block ??= Number(r.block_identifier?.index);
+    rows.push(...((r.validators ?? []) as any[]).map(mapSnapshotValidator));
+    if (r.next_offset === undefined || r.next_offset === null) break;
+    offset = Number(r.next_offset);
+  }
+  // the snapshot's ranks are the latest round's; drop rows no longer in it
+  dir.list = [];
   merge(rows);
-  if (page === 1 && rows.length) dropOutdatedRanks(rows, priority);
-  return body.meta?.pageCount ?? 1;
-}
-
-/**
- * The top page names every validator ranked 1..100 right now. Anyone else still holding a rank in
- * that range here has dropped out of it since: their row is out of date, so it is fetched again
- * (and shown without a rank meanwhile, instead of sharing a rank with the validator now holding it).
- */
-function dropOutdatedRanks(rows: Delegate[], priority: "interactive" | "background") {
-  const fresh = new Set(rows.map((r) => r.publicKey.toLowerCase()));
-  const maxRank = Math.max(...rows.map((r) => r.rank || 0));
-  const outdated = dir.list.filter((d) => d.rank && d.rank <= maxRank && !fresh.has(d.publicKey.toLowerCase()));
-  if (!outdated.length) return;
-  for (const d of outdated) d.rank = 0;
-  merge([]);
-  for (const d of outdated)
-    get(`/validators/${d.address}`, priority)
-      .then((b) => {
-        merge([mapValidator(b.data)]);
-        persist();
-      })
-      .catch(() => {});
-}
-
-let fullLoad: Promise<void> | null = null;
-async function loadAll() {
-  const pages = await loadPage(1, "interactive");
+  fillLastBlocks();
   dir.loaded = true;
-  for (let p = 2; p <= pages; p++) await loadPage(p, "background");
   dir.complete = true;
+  persist();
+}
+
+/** Each validator's newest block among the live window. */
+function fillLastBlocks() {
+  let changed = false;
+  for (const b of [...live.blocks].reverse()) {
+    const d = byPk.get(b.generator.address.toLowerCase());
+    if (d && (!d.blocks.last || d.blocks.last.height < b.height)) {
+      d.blocks.last = { id: b.id, height: b.height, timestamp: b.timestamp };
+      changed = true;
+    }
+  }
+  if (changed) dir.version++;
+}
+
+/** Seated validators without a block in the window (down for a while): one lookup each, once. */
+const looked = new Set<string>();
+async function lookUpLastBlocks() {
+  const oldest = live.blocks.at(-1)?.height ?? 0;
+  for (const d of dir.list) {
+    if (!d.seated || d.isResigned || (d.blocks.last && d.blocks.last.height >= oldest) || looked.has(d.address)) continue;
+    looked.add(d.address);
+    try {
+      const r = await indexer("/search/blocks", { validator_identifier: { address: d.address }, limit: 1 }, "bulk");
+      const b = r.blocks?.[0];
+      if (b) {
+        const m = mapSummary(b);
+        if (!d.blocks.last || d.blocks.last.height < m.height) d.blocks.last = { id: m.id, height: m.height, timestamp: m.timestamp };
+        dir.version++;
+      }
+    } catch {
+      looked.delete(d.address);
+    }
+  }
   persist();
 }
 
@@ -137,54 +148,83 @@ export function startDirectory() {
     dir.complete = cached.complete;
     index();
   }
-  const stale = !cached || Date.now() - cached.at > DIRECTORY_TTL || !cached.complete;
-
-  const refreshTop = () => loadPage(1, cached ? "background" : "interactive").then(() => persist()).catch(() => {});
-  if (stale) fullLoad = loadAll().catch(() => {});
-  else refreshTop();
+  const fresh = cached && Date.now() - cached.at < 5 * 60_000;
+  const reload = (p: "interactive" | "background") => loadAll(p).catch(() => setTimeout(() => reload("background"), 15_000));
+  if (!fresh) reload(cached ? "background" : "interactive");
   setInterval(() => {
-    if (!document.hidden && !fullLoad) fullLoad = loadAll().catch(() => {}).finally(() => (fullLoad = null));
+    if (!document.hidden) reload("background");
   }, DIRECTORY_TTL);
 
-  // votes move with vote transactions: refresh the top page once per round
-  let lastRound = 0;
+  let lookedUp = false;
   onNewBlocks((blocks) => {
     for (const b of blocks) {
       const d = byPk.get(b.generator.address.toLowerCase());
       if (d && (!d.blocks.last || d.blocks.last.height < b.height)) {
         d.blocks.produced++;
+        if (d.production.forged !== undefined) {
+          d.production.forged++;
+          d.production.assigned = (d.production.assigned ?? 0) + 1;
+          d.production.approval = (d.production.forged / d.production.assigned) * 100;
+        }
         d.blocks.last = { id: b.id, height: b.height, timestamp: b.timestamp };
       }
     }
-    const r = roundOf(blocks[blocks.length - 1].height);
-    // every visible tab (not just the polling one): one request per round keeps votes current
-    if (lastRound && r !== lastRound && !document.hidden) refreshTop();
-    lastRound = r;
+    applySeats();
+    dir.version++;
+    if (!lookedUp && dir.loaded && live.blocks.length >= 60) {
+      lookedUp = true;
+      fillLastBlocks();
+      setTimeout(lookUpLastBlocks, 3000);
+    }
   });
 }
 
-// ---------- missed blocks ----------
+/** Ranks and votes of the seated validators from the round's /round/validators (read anyway). */
+let seatsOfRound = 0;
+function applySeats() {
+  const r = live.round ? cachedRound(live.round.number) : undefined;
+  if (!r?.confirmed || r.round === seatsOfRound || !dir.loaded) return;
+  seatsOfRound = r.round;
+  const seated = new Set(r.seats.map((s) => s.address));
+  let changed = false;
+  for (const s of r.seats) {
+    const d = byPk.get(s.address.toLowerCase());
+    if (d && (d.rank !== s.rank || d.votes !== s.votes || !d.seated)) {
+      d.rank = s.rank;
+      d.votes = s.votes;
+      d.seated = true;
+      changed = true;
+    }
+  }
+  // validators that lost their seat: standby now (their exact rank comes with the next snapshot)
+  for (const d of dir.list) {
+    if (d.seated && !seated.has(d.address)) {
+      d.seated = false;
+      if (d.rank > 0 && d.rank <= chain.activeDelegates) d.rank = chain.activeDelegates + 1;
+      changed = true;
+    }
+  }
+  if (changed) {
+    dir.list = sortList([...dir.list]);
+    index();
+  }
+}
+
+// ---------- missed slots ----------
 interface MissedEvent {
-  /** time of the block whose number was being decided (ms) */
+  /** the slot's start (ms) */
   ms: number;
-  height: number;
-  /** consensus round that was missed */
-  k: number;
-  /** validator address, lower case */
+  slot: number;
+  /** validator address */
   pk: string;
 }
-/** A scanned block: just what the scan needs. */
-interface Point {
-  height: number;
-  ms: number;
-  round: number;
-  proposer: string;
-}
 interface ScanState {
-  lo: number; // lowest scanned height
-  loMs: number;
-  hi: number; // highest scanned height
-  hiMs: number;
+  /** heights up to this one are covered (missed slots are listed by the block after the gap) */
+  hi: number;
+  /** slot of block `hi` */
+  hiSlot: number;
+  /** start of the covered window (ms) */
+  fromMs: number;
   events: MissedEvent[];
 }
 
@@ -193,9 +233,9 @@ export const missed = $state({
   progress: 0,
   ready: false,
   windowHours: 24,
-  /** by validator address, lower case */
+  /** by validator address */
   counts: {} as Record<string, number>,
-  /** latest missed turn per validator (ms) */
+  /** latest missed slot per validator (ms) */
   lastMissed: {} as Record<string, number>,
   total: 0,
   /** the scan reaches the tip: health dots are only shown while this holds */
@@ -204,41 +244,12 @@ export const missed = $state({
 
 const scanKey = () => `${STORE}:missed`;
 let scan: ScanState | null = null;
-
 const windowMs = () => MISSED_WINDOW_HOURS * 3600_000;
-/** the newest round there is (so a missing round order is fetched with its whole /rounds page) */
-const latestRound = () => (live.tip ? roundOf(live.tip.height) : 0);
-
-async function eventsIn(points: Point[]): Promise<MissedEvent[]> {
-  const out: MissedEvent[] = [];
-  for (const p of points) {
-    if (!p.round) continue;
-    const list = await roundOrder(roundOf(p.height), "bulk", latestRound());
-    missedBefore(list, { height: p.height, id: "", proposer: p.proposer, round: p.round }).forEach((a, k) =>
-      out.push({ ms: p.ms, height: p.height, k, pk: a.toLowerCase() }),
-    );
-  }
-  return out;
-}
-
-/** heights of the scan's missed turns, ascending (to count turns between two of them) */
-let missHeights: number[] = [];
-/** missed turns in the scan below `height` */
-function missesBelow(height: number): number {
-  let lo = 0, hi = missHeights.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (missHeights[mid] < height) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
 
 function recount() {
   if (!scan) return;
   const from = nowMs() - windowMs();
   scan.events = scan.events.filter((e) => e.ms >= from);
-  missHeights = scan.events.map((e) => e.height).sort((a, b) => a - b);
   const counts: Record<string, number> = {};
   const last: Record<string, number> = {};
   for (const e of scan.events) {
@@ -248,237 +259,135 @@ function recount() {
   missed.counts = counts;
   missed.lastMissed = last;
   missed.total = scan.events.length;
-  // share of the window's blocks scanned (a stalled chain has none after its tip)
-  const span = Math.max(0, scan.hiMs - Math.max(scan.loMs, from));
-  missed.progress = Math.min(1, span / Math.max(1, scan.hiMs - from));
-  if (scan.loMs <= from || scan.lo <= chain.genesis + 1) missed.progress = 1;
-  missed.ready = missed.progress >= 1;
-  missed.current = !!live.tip && live.tip.height - scan.hi <= 2;
+  missed.progress = 1;
+  missed.ready = true;
+  missed.current = !!live.tip && live.tip.height - scan.hi <= 1;
   save(scanKey(), scan);
 }
 
-const toPoint = (b: Block): Point => ({ height: b.height, ms: b.timestamp.unix * 1000, round: b.round, proposer: b.generator.address });
-
-async function rangeAsc(from: number, to: number, priority: "bulk" | "background" = "bulk") {
-  const body = await get(`/blocks?number.from=${from}&number.to=${to}&orderBy=number:asc&limit=100`, priority);
-  return (body.data as any[]).map(mapBlock).map(toPoint);
+/** Missed slots reported after height `after` (or in the window), all pages, oldest first. */
+async function fetchMissed(after: number | null, fromMs: number): Promise<{ events: MissedEvent[]; tip: number }> {
+  const events: MissedEvent[] = [];
+  let tip = 0;
+  for (let offset = 0; offset < 20_000; ) {
+    const body: Record<string, unknown> = { offset, limit: 100 };
+    if (after !== null) body.min_block = after + 1;
+    else body.min_time_ms = Math.floor(fromMs);
+    if (tip) body.max_block = tip; // every page at the first page's tip
+    const r = await indexer("/search/missed-slots", body, "bulk");
+    tip ||= Number(r.block_identifier?.index ?? 0);
+    for (const m of (r.missed_slots ?? []) as any[]) {
+      events.push({ ms: Number(m.time_ms), slot: Number(m.slot), pk: String(m.validator?.address ?? "") });
+    }
+    if (r.next_offset === undefined || r.next_offset === null) break;
+    offset = Number(r.next_offset);
+  }
+  return { events: events.reverse(), tip };
 }
 
 let scanning = false;
-// Every change to the scan runs through this queue, one at a time: live blocks, catch-up after a
-// gap and the backward fill all move scan.hi / scan.lo, so they must never interleave.
 let queue: Promise<unknown> = Promise.resolve();
 const enqueue = (fn: () => Promise<void>) => (queue = queue.then(fn).catch(() => {}));
 
-/** Fresh scan of the latest 100 blocks (first visit, or after a gap too long to fill). */
-async function freshScan(): Promise<boolean> {
-  const tip = live.tip;
-  if (!tip) return false;
-  const pts = await rangeAsc(Math.max(chain.genesis + 1, tip.height - 99), tip.height, "background");
-  if (!pts.length) return false;
-  scan = { lo: pts[0].height, loMs: pts[0].ms, hi: pts.at(-1)!.height, hiMs: pts.at(-1)!.ms, events: await eventsIn(pts) };
+/** The scan from the cache, or the whole window. Then catch up with what is new. */
+async function catchUp() {
+  if (!live.tip) return;
+  if (scan && scan.hi >= live.tip.height) return recount();
+  const fromMs = nowMs() - windowMs();
+  const fresh = !scan || scan.hi < live.tip.height - 3 * 3600 / chain.blocktime; // more than 3 h behind: start over
+  const { events, tip } = await fetchMissed(fresh ? null : scan!.hi, fromMs);
+  const tipBlock = live.blocks.find((b) => b.height === tip);
+  if (fresh) scan = { hi: tip, hiSlot: tipBlock?.slot ?? slotOf(nowMs()), fromMs, events };
+  else {
+    const have = new Set(scan!.events.map((e) => e.slot));
+    scan!.events.push(...events.filter((e) => !have.has(e.slot)));
+    scan!.hi = Math.max(scan!.hi, tip);
+    if (tipBlock) scan!.hiSlot = tipBlock.slot;
+  }
   recount();
-  return true;
+  // blocks that arrived meanwhile (their gaps are worked out locally)
+  extend(live.blocks.filter((b) => b.height > scan!.hi).reverse());
 }
 
-/** Append blocks above scan.hi, if they continue it without a gap. */
-async function extend(points: Point[]): Promise<boolean> {
+/** Gaps between consecutive live blocks are missed slots. */
+function extend(blocks: { height: number; slot: number }[]): boolean {
   if (!scan) return false;
-  const pts = points.filter((p) => p.height > scan!.hi);
-  if (!pts.length) return true;
-  if (pts[0].height !== scan.hi + 1) return false;
-  scan.events.push(...(await eventsIn(pts)));
-  scan.hi = pts.at(-1)!.height;
-  scan.hiMs = pts.at(-1)!.ms;
+  for (const b of blocks) {
+    if (b.height <= scan.hi) continue;
+    if (b.height !== scan.hi + 1) return false;
+    for (let s = scan.hiSlot + 1; s < b.slot; s++) {
+      const o = cachedRound(roundOfSlot(s));
+      const pk = o?.order[s - roundFirstSlot(o.round)];
+      if (pk) scan.events.push({ ms: chain.epochMs + s * chain.blocktime * 1000, slot: s, pk });
+    }
+    scan.hi = b.height;
+    scan.hiSlot = b.slot;
+  }
   recount();
   return true;
-}
-
-/** Blocks in a full window at most (8 s each), to tell when filling a gap is not worth it. */
-const windowBlocks = () => Math.round(windowMs() / 1000 / chain.blocktime);
-
-/**
- * Bring the scan up to the tip. Runs on start and after ANY gap: a hidden tab or a sleeping laptop
- * reloads the recent blocks without announcing them, and a follower tab may miss messages.
- */
-async function catchUp(): Promise<void> {
-  for (let tries = 0; scan && live.tip && scan.hi < live.tip.height && tries < 50; ) {
-    // too far behind to fill (more than the window): start over from the tip
-    if (live.tip.height - scan.hi > windowBlocks()) {
-      if (!(await freshScan())) return;
-      fillBack();
-      continue;
-    }
-    try {
-      const pts = await rangeAsc(scan.hi + 1, Math.min(scan.hi + 100, live.tip.height), "background");
-      if (!pts.length || !(await extend(pts))) tries++;
-    } catch {
-      tries++;
-      await new Promise((r) => setTimeout(r, 5000));
-    }
-  }
-}
-
-/** Fill backward down to the start of the window (bulk priority, paused while hidden). */
-const FILL_PARALLEL = 4;
-let filling = false;
-async function fillBack() {
-  if (filling) return;
-  filling = true;
-  try {
-    while (scan && scan.lo > chain.genesis + 1 && scan.loMs > nowMs() - windowMs()) {
-      if (document.hidden) {
-        await new Promise((r) => setTimeout(r, 3000));
-        continue;
-      }
-      try {
-        const lo = scan.lo;
-        // the next FILL_PARALLEL ranges of 100 below the scan, read at once, newest first
-        const ranges: [number, number][] = [];
-        for (let i = 0, top = lo - 1; i < FILL_PARALLEL && top > chain.genesis; i++, top -= 100) ranges.push([Math.max(chain.genesis + 1, top - 99), top]);
-        const parts = await Promise.all(ranges.map(([f, t]) => rangeAsc(f, t)));
-        const pts = parts.reverse().flat(); // ascending
-        if (!pts.length) break;
-        // a range that came back short would leave a hole: keep only what joins the scan
-        let first = pts.length - 1;
-        while (first > 0 && pts[first - 1].height === pts[first].height - 1) first--;
-        const joined = pts.slice(first);
-        if (joined.at(-1)!.height !== lo - 1) break;
-        await enqueue(async () => {
-          if (!scan || scan.lo !== lo) return; // the scan was restarted meanwhile
-          scan.events.push(...(await eventsIn(joined)));
-          scan.lo = joined[0].height;
-          scan.loMs = joined[0].ms;
-          recount();
-        });
-      } catch {
-        await new Promise((r) => setTimeout(r, 5000));
-      }
-    }
-  } finally {
-    filling = false;
-    recount();
-  }
 }
 
 export async function startMissedScan() {
   missed.windowHours = MISSED_WINDOW_HOURS;
-  const tip = live.tip;
-  if (!tip || scanning) return;
+  if (!live.tip || scanning) return;
   scanning = true;
   scan = load<ScanState>(scanKey());
-  // stale or broken cache: start over
-  if (!scan || typeof scan.hiMs !== "number" || scan.hi > tip.height || tip.height - scan.hi > windowBlocks()) scan = null;
-  await enqueue(async () => {
-    if (!scan && !(await freshScan())) return;
-    recount();
-    await catchUp();
-  });
+  if (!scan || typeof scan.hiSlot !== "number" || scan.hi > live.tip.height) scan = null;
+  await enqueue(catchUp);
   if (!scan) {
-    scanning = false; // the API failed: try again shortly
+    scanning = false;
     setTimeout(() => startMissedScan(), 10_000);
     return;
   }
-
-  // live blocks extend the top; a gap (or a resync that skipped announcing blocks) is filled first
   onNewBlocks((blocks) => {
-    const pts = blocks.map(toPoint);
     void enqueue(async () => {
-      if (!(await extend(pts))) {
+      if (!extend(blocks)) {
         missed.current = false;
         await catchUp();
       }
     });
   });
-  // safety net: resyncs replace the recent window silently, so check for a gap regularly too
   setInterval(() => {
-    recount(); // also lets old events fall out of the window
-    if (scan && live.tip && live.tip.height - scan.hi > 2 && !document.hidden) void enqueue(catchUp);
-  }, 30_000);
-
-  fillBack();
-
-  // dev only (stripped from builds): leave the scan N blocks behind, like a resync that announced
-  // nothing, to test that it recovers on its own
-  if (import.meta.env.DEV) {
-    (window as any).__rewindMissedScan = (n: number) =>
-      enqueue(async () => {
-        if (!scan) return;
-        scan.hi -= n;
-        scan.events = scan.events.filter((e) => e.height <= scan!.hi);
-      });
-  }
+    recount(); // old events fall out of the window
+    if (scan && live.tip && live.tip.height - scan.hi > 1 && !document.hidden) void enqueue(catchUp);
+  }, 60_000);
 }
 
 /**
- * Height of the validator's newest block: its block in the live round counts as soon as it shows
- * up (RPC, ~1 s), not only once REST has it and `blocks.last` moves (often a block later), so the
- * health dot turns green the moment the block arrives.
- */
-function latestBlockHeight(d: Delegate): number {
-  let h = d.blocks.last?.height ?? 0;
-  const pk = d.publicKey.toLowerCase();
-  for (const f of Object.values(live.round?.forged ?? {})) if (f.height > h && f.publicKey.toLowerCase() === pk) h = f.height;
-  return h;
-}
-
-/**
- * Missed turns since the validator's last block (its current streak), oldest first, as positions
- * in proposal turns: every block number takes one turn plus one per miss before it, so the turn
- * of miss k at height h is h + (misses below h) + k. Turns, not time: a stalled chain can put
- * hours between two turns that were only a few turns apart.
+ * Missed slots since the validator's last block (its current streak), oldest first: the scan's,
+ * plus a slot of the live round that has passed without a block (before the next block proves it).
  */
 function missStreak(d: Delegate): number[] {
   if (!scan) return [];
-  const pk = d.publicKey.toLowerCase();
-  const lastHeight = latestBlockHeight(d);
-  const out = missed.lastMissed[pk]
-    ? scan.events.filter((e) => e.pk === pk && e.height > lastHeight).map((e) => e.height + missesBelow(e.height) + e.k)
-    : [];
-  out.push(...liveMisses(pk, lastHeight, scan.hi));
+  const pk = d.address;
+  const lastMs = d.blocks.last ? d.blocks.last.timestamp.unix * 1000 : 0;
+  const out = missed.lastMissed[pk] ? scan.events.filter((e) => e.pk === pk && e.ms > lastMs).map((e) => e.slot) : [];
+  const r = live.round;
+  if (r) {
+    const i = r.order.indexOf(pk);
+    const s = r.firstSlot + i;
+    if (i >= 0 && !out.includes(s) && s > scan.hiSlot) {
+      const st = slotStatus(r, s, slotOf(live.now, true), live.tip?.slot ?? 0, chain.blocktime * 1000);
+      if (st.kind === "missed") out.push(s);
+    }
+  }
   return out.sort((a, b) => a - b);
 }
 
-/**
- * The validator's missed turns in the live round that the scan does not have yet: the scan reads
- * REST blocks, often a block (~9 s) behind RPC, while the round already shows the turn as missed
- * once the next block arrives. Same positions as the scan's: the round's first turn is its first
- * block number plus the misses below it, and every turn of the round after that is one more.
- */
-function liveMisses(pk: string, lastHeight: number, scanHi: number): number[] {
-  const r = live.round;
-  if (!r || r.count === 0) return [];
-  const n = r.order.length;
-  const slots = Object.keys(r.forged).map(Number).sort((a, b) => a - b);
-  const base = r.startHeight + missesBelow(r.startHeight) - r.firstSlot;
-  const out: number[] = [];
-  for (let s = r.firstSlot; s < r.tipSlot; s++) {
-    if (r.forged[s] || r.skipped[s] || r.order[s % n].toLowerCase() !== pk) continue;
-    // the block number this turn was deciding: the next block made after it
-    const h = r.forged[slots.find((x) => x > s)!].height;
-    if (h > scanHi && h > lastHeight) out.push(base + s);
-  }
-  return out;
-}
-
-/** Missed turns in a row, since the last block. */
 export function missedSinceLastBlock(d: Delegate): number {
   return missStreak(d).length;
 }
 
 /** Forging health; the rule (and why) is in roundview.ts. */
 export type Health = "forging" | "missed" | "not-forging" | "unknown";
-/** Last health worked out while the scan was current, shown while it catches up (tab back in view). */
 const lastHealth = new Map<string, Health>();
 export function forgingHealth(d: Delegate): Health {
-  // until the scan covers the latest blocks, "no misses seen" would just mean "not looked yet":
-  // show the last known status meanwhile, and "unknown" only if there is none
   if (!missed.current) return lastHealth.get(d.publicKey) ?? "unknown";
-  // streak positions in turns: half a rotation is 27 turns
+  // a seated validator that has never had a slot yet (just seated) counts as forging
   const h = healthFromStreak(missStreak(d), chain.activeDelegates);
   lastHealth.set(d.publicKey, h);
   return h;
 }
 
-/** Missed turns in the window, by address. */
-export const missedCount = (address: string | undefined | null) => (address ? (missed.counts[address.toLowerCase()] ?? 0) : 0);
+/** Missed slots in the window, by address. */
+export const missedCount = (address: string | undefined | null) => (address ? (missed.counts[address] ?? 0) : 0);

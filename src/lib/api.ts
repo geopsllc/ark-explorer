@@ -1,192 +1,211 @@
 /**
- * Every API request goes through here. Timeouts, retries and pacing were first tuned on api.ark.io
- * (ARK Core); the limits below were re-measured on the Mainsail testnet (November 2026):
+ * Every API request goes through here. The IceRoot API is Mesh (Rosetta) style: every call is a
+ * POST with a JSON body that names the network. Two services sit behind one edge:
  *
- * - REST (testnet.mainsailhq.com/api): no limit is enforced. It sends x-ratelimit-limit: 200,
- *   but the remaining count never goes down and 1,000+ requests a minute were all answered.
- *   We still keep a budget (REQUEST_BUDGET, 600/min) so one browser stays polite.
- * - JSON-RPC (/rpc/api): 150 requests per fixed 60 s window per IP, then 429 until the window
- *   ends. Only the tip watcher uses it (~20-30 requests/min); its budget is RPC_BUDGET (120).
- * - Requests are counted in a sliding 60 s window per host and each priority stops at its own
- *   share of that host's budget. After a 429 the host is paused (REST: probed every 10 s).
- * - Block lists are always read by number range (/blocks?number.from=&number.to=): cheap and
- *   exact, also for the live poller.
- * - Deep newest-first pages are read oldest-first and reversed (see `pagedNewestFirst`).
+ * - the relay (PRIMARY_API): live state: validators, the current round, accounts, names;
+ * - the indexer (INDEXER_API): history: blocks, transactions, votes, missed slots, and the block
+ *   event stream (live.svelte.ts), which is what keeps the explorer live without polling.
+ *
+ * Limits (heartwood-core docs/spec/api.md section 8, indexer.md section 4): the edge limits each
+ * client over a 60 s window (HTTP 429 with `retry_after_seconds`), and the indexer serves at most 3
+ * requests in flight per client (one more is answered 503 `unavailable`, retriable). Searches
+ * without a key field and the validator measurements are "heavy" reads with two permits for the
+ * whole server, so they can also answer 503 while others run them.
+ *
+ * So requests are queued per service (at most MAX_IN_FLIGHT at once, the user's first), counted in
+ * a sliding 60 s window, and each priority stops at its own share of the budget. After a 429 the
+ * service is paused for the time the edge asks.
  *
  * Priorities:
- * - interactive (what the user is looking at): 10 s timeout, 500 retried after 0.3 s and 1 s,
- *   network errors after 0.5 s and 1.5 s, 4xx never.
- * - live (block poller, tip watcher): 3 s timeout, no retries: the next poll is seconds away.
- * - background (directory): 8 s timeout, no retries; paused when the budget runs low.
- * - bulk (the 24 h missed-turn scan): like background but with a smaller share, so a first
- *   visit's scan cannot hold up the pages on screen.
+ * - interactive (what the user is looking at): 10 s timeout, retried on 503/500 and network errors;
+ * - live (round order at a round change): 4 s timeout, one retry;
+ * - background (directory, catch-up): 8 s timeout, retried on 503 only;
+ * - bulk (the 24 h missed-slot list): like background, with a smaller share of the budget.
  */
-import { PRIMARY_API, REQUEST_BUDGET, RPC_API, RPC_BUDGET } from "./site";
+import { INDEXER_API, MAX_IN_FLIGHT, NETWORK_ID, PRIMARY_API, REQUEST_BUDGET } from "./site";
 
 export type Priority = "interactive" | "live" | "background" | "bulk";
 
 export class ApiError extends Error {
-  constructor(message: string, public status?: number) {
+  constructor(
+    message: string,
+    public status?: number,
+    /** the API's error name, e.g. "block_not_found" */
+    public code?: string,
+  ) {
     super(message);
   }
 }
 
 export class RateLimitError extends ApiError {
   constructor(public seconds: number) {
-    super(`The API rate limit was reached. Retrying in ${Math.max(1, Math.ceil(seconds))}s…`, 429);
+    super(`The API rate limit was reached. Retrying in ${Math.max(1, Math.ceil(seconds))}s…`, 429, "rate_limited");
   }
 }
 
-const TIMEOUT: Record<Priority, number> = { interactive: 10_000, live: 3_000, background: 8_000, bulk: 8_000 };
-const RETRY: Record<Priority, { server: number[]; network: number[] }> = {
-  interactive: { server: [300, 1000], network: [500, 1500] },
-  live: { server: [], network: [] },
-  background: { server: [], network: [] },
-  bulk: { server: [], network: [] },
+/** True for the API's "no such thing" answers (any *_not_found). */
+export const notFound = (e: unknown) => e instanceof ApiError && (e.status === 404 || /not_found$/.test(e.code ?? ""));
+
+const TIMEOUT: Record<Priority, number> = { interactive: 10_000, live: 4_000, background: 8_000, bulk: 8_000 };
+/** Retry waits (ms) for retriable answers (503 unavailable, 500) and network errors. */
+const RETRY: Record<Priority, number[]> = {
+  interactive: [400, 1200, 2500],
+  live: [600],
+  background: [1500, 4000],
+  bulk: [2000, 5000],
 };
 /** Share of the per-minute budget each priority may use (the rest stays free for higher ones). */
-const SHARE: Record<Priority, number> = { interactive: 1, live: 0.9, background: 0.75, bulk: 0.35 };
-/** Longest wait for budget that is absorbed silently instead of reported. */
+const SHARE: Record<Priority, number> = { interactive: 1, live: 0.9, background: 0.75, bulk: 0.5 };
+const RANK: Record<Priority, number> = { interactive: 0, live: 1, background: 2, bulk: 3 };
 const MAX_SILENT_WAIT_MS = 3000;
 const WINDOW_MS = 60_000;
-const PROBE_MS = 10_000;
-/** After an RPC 429: its window is 60 s long and started at most 60 s ago. */
-const RPC_PAUSE_MS = 20_000;
 
-/** One rate-limited host. */
-interface Bucket {
-  budget: number;
-  started: number[]; // request start times inside the window
-  pausedUntil: number; // after a 429: no requests before this (except the REST probe)
+/** One service behind the edge: its own queue of requests in flight. */
+interface Service {
+  base: string;
+  inFlight: number;
+  waiting: { rank: number; go: () => void }[];
 }
-const rest: Bucket = { budget: REQUEST_BUDGET, started: [], pausedUntil: 0 };
-const rpcBucket: Bucket = { budget: RPC_BUDGET, started: [], pausedUntil: 0 };
-let probing = false;
+const relaySvc: Service = { base: PRIMARY_API, inFlight: 0, waiting: [] };
+const indexerSvc: Service = { base: INDEXER_API, inFlight: 0, waiting: [] };
+/**
+ * Heavy reads hold the client's ONE heavy-read permit on the indexer (a second one at the same time
+ * is answered 503), so they wait for each other here instead.
+ */
+const heavyLane: Service = { base: INDEXER_API, inFlight: 0, waiting: [] };
+const HEAVY_GAP_MS = 250;
+const HEAVY_ALWAYS = new Set(["/validator/snapshot", "/validator/sharing", "/validator/funding", "/validator/reliability"]);
+const KEY_FIELDS: Record<string, string[]> = {
+  "/search/transactions": ["transaction_identifier", "account_identifier", "address", "sender", "recipient", "memo"],
+  "/search/blocks": ["validator_identifier"],
+  "/search/missed-slots": ["validator_identifier"],
+  "/search/votes": ["voter", "validator_identifier"],
+};
+/** indexer.md "Heavy reads": the measurements, and searches without a key field, deep or with `or`. */
+export function isHeavy(path: string, body: Record<string, unknown>): boolean {
+  if (HEAVY_ALWAYS.has(path)) return true;
+  const keys = KEY_FIELDS[path];
+  if (!keys) return false;
+  return !keys.some((k) => body[k] !== undefined) || Number(body.offset ?? 0) >= 1000 || body.operator === "or";
+}
 
-export const stats = { requests: 0, rpcRequests: 0, last429: 0 };
+/** The edge counts requests per client, whichever service they go to. */
+const started: number[] = [];
+let pausedUntil = 0;
+
+export const stats = { requests: 0, last429: 0, byRoute: {} as Record<string, number> };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Milliseconds until `priority` may start a request on `b` (0 = now). */
-function budgetWait(b: Bucket, priority: Priority, now: number): number {
-  while (b.started.length && now - b.started[0] >= WINDOW_MS) b.started.shift();
-  if (now < b.pausedUntil) return b.pausedUntil - now;
-  const limit = Math.floor(b.budget * SHARE[priority]);
-  if (b.started.length < limit) return 0;
-  return b.started[b.started.length - limit] + WINDOW_MS - now + 5;
+function budgetWait(priority: Priority, now: number): number {
+  while (started.length && now - started[0] >= WINDOW_MS) started.shift();
+  if (now < pausedUntil) return pausedUntil - now;
+  const limit = Math.floor(REQUEST_BUDGET * SHARE[priority]);
+  if (started.length < limit) return 0;
+  return started[started.length - limit] + WINDOW_MS - now + 5;
 }
 
-async function acquire(b: Bucket, priority: Priority) {
+async function acquireBudget(priority: Priority) {
   for (;;) {
-    const wait = budgetWait(b, priority, Date.now());
+    const wait = budgetWait(priority, Date.now());
     if (wait === 0) break;
     if (priority === "interactive" && wait > MAX_SILENT_WAIT_MS) throw new RateLimitError(wait / 1000);
-    if (priority === "live" && wait > 1000) throw new RateLimitError(wait / 1000); // the poller retries on its own schedule
     await sleep(Math.min(wait, 1000));
   }
-  b.started.push(Date.now());
+  started.push(Date.now());
 }
 
-/** After a REST 429 nothing is sent until a cheap probe gets through (every 10 s). */
-function startProbe() {
-  if (probing) return;
-  probing = true;
-  rest.pausedUntil = Date.now() + PROBE_MS;
-  (async () => {
-    for (;;) {
-      await sleep(Math.max(0, rest.pausedUntil - Date.now()));
-      try {
-        const res = await fetch(PRIMARY_API + "/blockchain", { cache: "no-store" });
-        if (res.status !== 429) break;
-      } catch {
-        /* network trouble: keep probing */
-      }
-      rest.pausedUntil = Date.now() + PROBE_MS;
-    }
-    rest.pausedUntil = 0;
-    probing = false;
-  })();
+/** A place among the service's MAX_IN_FLIGHT requests; higher priorities are served first. */
+function acquireSlot(s: Service, priority: Priority, max = MAX_IN_FLIGHT): Promise<void> {
+  if (s.inFlight < max) {
+    s.inFlight++;
+    return Promise.resolve();
+  }
+  return new Promise((go) => {
+    const rank = RANK[priority];
+    const i = s.waiting.findIndex((w) => w.rank > rank);
+    const entry = { rank, go: () => (s.inFlight++, go()) };
+    if (i < 0) s.waiting.push(entry);
+    else s.waiting.splice(i, 0, entry);
+  });
+}
+function releaseSlot(s: Service) {
+  s.inFlight--;
+  s.waiting.shift()?.go();
 }
 
-/** fetch with the priority's timeout, tied to the caller's abort signal */
-async function timedFetch(url: string, init: RequestInit, priority: Priority, signal?: AbortSignal): Promise<Response> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), TIMEOUT[priority]);
-  const onAbort = () => ctrl.abort();
-  signal?.addEventListener("abort", onAbort);
+async function once(s: Service, path: string, body: object, priority: Priority, signal?: AbortSignal): Promise<any> {
+  const heavy = s === indexerSvc && isHeavy(path, body as Record<string, unknown>);
+  if (heavy) await acquireSlot(heavyLane, priority, 1);
   try {
-    return await fetch(url, { ...init, signal: ctrl.signal, cache: "no-store" });
-  } catch (e: any) {
-    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    throw new ApiError(ctrl.signal.aborted ? "The API did not answer in time" : "Network error");
+    return await onceInSlot(s, path, body, priority, signal);
   } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
+    // the indexer frees the permit a moment after its answer: the next heavy read waits a little
+    if (heavy) setTimeout(() => releaseSlot(heavyLane), HEAVY_GAP_MS);
   }
 }
 
-let rpcId = 0;
-/**
- * One JSON-RPC call (eth_* methods of the node), on its own budget. No retries: only the tip
- * watcher uses it, and it falls back to the REST poller while RPC fails.
- */
-export async function rpc(method: string, params: unknown[] = [], priority: Priority = "live", signal?: AbortSignal): Promise<any> {
-  await acquire(rpcBucket, priority);
-  stats.rpcRequests++;
-  const res = await timedFetch(
-    RPC_API,
-    { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }) },
-    priority,
-    signal,
-  );
-  let body: any = null;
+async function onceInSlot(s: Service, path: string, body: object, priority: Priority, signal?: AbortSignal): Promise<any> {
+  await acquireSlot(s, priority);
   try {
-    body = await res.json();
-  } catch {
-    /* handled below */
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    await acquireBudget(priority);
+    stats.requests++;
+    stats.byRoute[path] = (stats.byRoute[path] ?? 0) + 1;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), TIMEOUT[priority]);
+    const onAbort = () => ctrl.abort();
+    signal?.addEventListener("abort", onAbort);
+    let res: Response;
+    try {
+      res = await fetch(s.base + path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ network_identifier: NETWORK_ID, ...body }),
+        signal: ctrl.signal,
+        cache: "no-store",
+      });
+    } catch {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      throw new ApiError(ctrl.signal.aborted ? "The API did not answer in time" : "Network error");
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+    let data: any = null;
+    try {
+      data = await res.json();
+    } catch {
+      if (res.ok) throw new ApiError("Invalid response from the API", res.status);
+    }
+    if (res.status === 429 || data?.message === "rate_limited") {
+      const secs = Number(data?.details?.retry_after_seconds ?? res.headers.get("retry-after") ?? 30) || 30;
+      stats.last429 = Date.now();
+      pausedUntil = Date.now() + secs * 1000;
+      throw new RateLimitError(secs);
+    }
+    if (!res.ok) {
+      const code: string | undefined = data?.message;
+      const why = [code, data?.details?.refusal].filter(Boolean).join(": ").replace(/_/g, " ");
+      // a retriable refusal (unavailable: the indexer was busy) is reported as 503 so it is retried
+      throw new ApiError(`API error ${res.status}${why ? ": " + why : ""}`, data?.retriable ? 503 : res.status, code);
+    }
+    return data;
+  } finally {
+    releaseSlot(s);
   }
-  if (res.status === 429 || body?.statusCode === 429) {
-    rpcBucket.pausedUntil = Date.now() + RPC_PAUSE_MS;
-    throw new RateLimitError(RPC_PAUSE_MS / 1000);
-  }
-  if (!res.ok || !body) throw new ApiError(`RPC error ${res.status}`, res.status);
-  if (body.error) throw new ApiError(`RPC error: ${body.error.message ?? body.error.code}`, 400);
-  return body.result;
 }
 
-async function once(path: string, priority: Priority, signal?: AbortSignal): Promise<any> {
-  await acquire(rest, priority);
-  stats.requests++;
-  const res = await timedFetch(/^https?:/.test(path) ? path : PRIMARY_API + path, {}, priority, signal);
-  if (res.status === 429) {
-    stats.last429 = Date.now();
-    startProbe();
-    throw new RateLimitError(PROBE_MS / 1000);
-  }
-  if (res.status === 404) throw new ApiError("Not found", 404);
-  let body: any = null;
-  try {
-    body = await res.json();
-  } catch {
-    if (res.ok) throw new ApiError("Invalid response from the API", res.status);
-  }
-  if (!res.ok) throw new ApiError(`API error ${res.status}${body?.message ? ": " + body.message : ""}`, res.status);
-  return body;
-}
-
-/** GET `path` (relative to the API base, e.g. "/blocks/1", or a full URL) and return the parsed JSON body. */
-export async function get(path: string, priority: Priority = "interactive", signal?: AbortSignal): Promise<any> {
+async function call(s: Service, path: string, body: object, priority: Priority, signal?: AbortSignal): Promise<any> {
   const plan = RETRY[priority];
-  let server = 0;
-  let network = 0;
+  let tries = 0;
   let rate = 0;
   for (;;) {
     try {
-      return await once(path, priority, signal);
+      return await once(s, path, body, priority, signal);
     } catch (e: any) {
       if (e?.name === "AbortError") throw e;
       if (e instanceof RateLimitError) {
-        // one silent retry when the wait is short and the user is waiting on it
         if (priority === "interactive" && rate === 0 && e.seconds * 1000 <= MAX_SILENT_WAIT_MS) {
           rate++;
           await sleep(e.seconds * 1000 + 100);
@@ -195,64 +214,19 @@ export async function get(path: string, priority: Priority = "interactive", sign
         throw e;
       }
       const status: number | undefined = e?.status;
-      if (status === undefined) {
-        if (network >= plan.network.length) throw e;
-        await sleep(plan.network[network++]);
-      } else if (status >= 500) {
-        if (server >= plan.server.length) throw e;
-        await sleep(plan.server[server++]);
-      } else {
-        throw e; // 4xx: retrying will not help
-      }
+      const retriable = status === undefined ? priority !== "background" && priority !== "bulk" : status >= 500;
+      if (!retriable || tries >= plan.length) throw e;
+      await sleep(plan[tries++]);
     }
   }
 }
 
-/** Rows deeper than this are read oldest-first (newest-first deep queries hit the 3.2 s timeout). */
-export const DEEP_OFFSET = 20_000;
+/** POST to the relay (live state). */
+export const relay = (path: string, body: object = {}, priority: Priority = "interactive", signal?: AbortSignal) =>
+  call(relaySvc, path, body, priority, signal);
 
-/**
- * One page of a newest-first list (`path` must already contain its filters, no page/limit/orderBy).
- * Pages deeper than DEEP_OFFSET rows are read oldest-first and reversed once the total is known;
- * newest-first is the fallback.
- */
-export async function pagedNewestFirst<T>(
-  path: string,
-  page: number,
-  limit: number,
-  knownTotal: number,
-  signal?: AbortSignal,
-): Promise<{ data: T[]; totalCount: number }> {
-  const sep = path.includes("?") ? "&" : "?";
-  const url = (p: number, dir: "asc" | "desc") => `${path}${sep}page=${p}&limit=${limit}&orderBy=timestamp:${dir}`;
-  const offset = (page - 1) * limit;
-  const newestFirst = async (priority: Priority = "interactive") => {
-    const body = await get(url(page, "desc"), priority, signal);
-    return { data: body.data as T[], totalCount: body.meta?.totalCount ?? 0 };
-  };
-  if (offset >= DEEP_OFFSET && !knownTotal) {
-    // opened straight on a deep page: a one-row query for the total is far cheaper than a deep newest-first one
-    const body = await get(`${path}${sep}page=1&limit=1`, "interactive", signal);
-    knownTotal = body.meta?.totalCount ?? 0;
-  }
-  if (offset < DEEP_OFFSET || !knownTotal || offset >= knownTotal) return newestFirst();
+/** POST to the indexer (history). */
+export const indexer = (path: string, body: object = {}, priority: Priority = "interactive", signal?: AbortSignal) =>
+  call(indexerSvc, path, body, priority, signal);
 
-  const oldestFirst = async (n: number, again = true): Promise<{ data: T[]; totalCount: number }> => {
-    const take = Math.min(limit, n - offset);
-    const start = n - offset - take;
-    const first = Math.floor(start / limit) + 1;
-    const pages = (start % limit) + take > limit ? [first, first + 1] : [first];
-    const bodies = await Promise.all(pages.map((p) => get(url(p, "asc"), "interactive", signal)));
-    const total: number = bodies[0].meta?.totalCount ?? n;
-    // rows arrived since the total was counted: the window moved, read it again
-    if (total !== n && again && offset < total) return oldestFirst(total, false);
-    const rows = bodies.flatMap((b) => b.data as T[]);
-    return { data: rows.slice(start % limit, (start % limit) + take).reverse(), totalCount: total };
-  };
-  try {
-    return await oldestFirst(knownTotal);
-  } catch (e) {
-    if (!(e instanceof ApiError) || (e.status !== undefined && e.status < 500)) throw e;
-    return newestFirst("background");
-  }
-}
+if (import.meta.env.DEV) (window as any).__apiStats = stats;

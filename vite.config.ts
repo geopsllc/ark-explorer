@@ -6,7 +6,7 @@ import { svelte } from "@sveltejs/vite-plugin-svelte";
 export default defineConfig({
   base: "./",
   plugins: [svelte()],
-  server: { port: 1430, strictPort: true },
-  preview: { port: 1431, strictPort: true },
+  server: { port: 1450, strictPort: true },
+  preview: { port: 1451, strictPort: true },
   build: { target: "es2020", assetsInlineLimit: 0 },
 });

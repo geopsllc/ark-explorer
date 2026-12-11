@@ -7,7 +7,7 @@
   import { ago, agoShort, arkCompact, countdown, formatInt } from "../lib/format";
   import { untrack } from "svelte";
   import type { Delegate } from "../lib/types";
-  import { forgerOf, roundEndSlot, roundSlots, validatorStatus, type TurnStatus } from "../lib/roundview";
+  import { forgerOf, roundSlots, validatorStatus, type TurnStatus } from "../lib/roundview";
 
   type Mode = "rank" | "order";
   type Tab = "active" | "standby" | "resigned";
@@ -22,37 +22,28 @@
   const active = $derived(dir.list.filter((d) => !d.isResigned && d.rank > 0 && d.rank <= n));
   const standby = $derived(dir.list.filter((d) => !d.isResigned && !(d.rank > 0 && d.rank <= n)));
   const resigned = $derived(dir.list.filter((d) => d.isResigned));
-  const byPk = $derived(new Map(dir.list.map((d) => [d.publicKey.toLowerCase(), d])));
+  const byPk = $derived(new Map(dir.list.map((d) => [d.publicKey, d])));
 
-  // Mainsail has no time slots: a "slot" is one proposal turn of the round (see lib/roundview.ts)
-  const curSlot = $derived((void live.round?.count, currentSlot(live.now)));
-  const tipSlot = $derived(live.round ? live.round.tipSlot : -1);
+  // IceRoot rounds are 53 time slots, one per seated validator (see lib/roundview.ts)
+  const blockMs = $derived(chain.blocktime * 1000);
+  const curSlot = $derived(currentSlot(live.now));
+  const tipSlot = $derived(live.tip ? live.tip.slot : -1);
   const slotStartMs = (s: number) => turnStartMs(s, live.now);
 
   // ----- round status (rules and edge cases in lib/roundview.ts) -----
   type RoundStatus = TurnStatus;
-  const roundEnd = $derived(live.round ? roundEndSlot(live.round, tipSlot, n) : -1);
   /** Rank View: one status per validator */
-  const roundStatus = $derived.by(() => {
-    const m = live.round ? validatorStatus(live.round, tipSlot, curSlot, n) : new Map<string, TurnStatus>();
-    return new Map([...m].map(([k, v]) => [k.toLowerCase(), v]));
-  });
-  const roundStatusOf = (address: string) => roundStatus.get(address.toLowerCase());
-  /** Forging View: one row per slot; grows by one row per missed slot */
-  const slotRows = $derived(live.round ? roundSlots(live.round, tipSlot, curSlot, n) : []);
-  /** before the next block is due, the proposer of the latest block still counts as forging now (as on mainnet) */
-  const forgingNow = $derived(
-    !live.round ? undefined
-    : curSlot < live.round.nextSlot && live.head?.proposer ? byPk.get(live.head.proposer.toLowerCase())
-    : byPk.get(forgerOf(live.round, curSlot, tipSlot, n)?.toLowerCase() ?? ""),
-  );
-  /** the turn after the one shown as forging now (a fractional curSlot: after the running one) */
-  const nextSlot = $derived(Math.ceil(curSlot) + 1);
-  const nextUp = $derived(live.round ? byPk.get(forgerOf(live.round, nextSlot, tipSlot, n)?.toLowerCase() ?? "") : undefined);
-  /** the slot after this one starts a new round (if the blocks in flight arrive) */
-  const nextIsNewRound = $derived(!!live.round && nextSlot > roundEnd);
+  const roundStatus = $derived(live.round ? validatorStatus(live.round, curSlot, tipSlot, blockMs) : new Map<string, TurnStatus>());
+  const roundStatusOf = (address: string) => roundStatus.get(address);
+  /** Forging View: the round's 53 slots */
+  const slotRows = $derived(live.round ? roundSlots(live.round, curSlot, tipSlot, blockMs) : []);
+  /** the slot running now, and the one after it (the next round's first slot is drawn from the same seats) */
+  const forgingNow = $derived(live.round ? byPk.get(forgerOf(live.round, curSlot) ?? "") : undefined);
+  const nextSlot = $derived(Math.floor(curSlot) + 1);
+  const nextIsNewRound = $derived(!!live.round && nextSlot >= live.round.firstSlot + live.round.order.length);
+  const nextUp = $derived(live.round && !nextIsNewRound ? byPk.get(forgerOf(live.round, nextSlot) ?? "") : undefined);
   const slotLeft = $derived(slotStartMs(nextSlot) - live.now);
-  /** no block for 2 minutes (~10 missed turns in a row): the chain has stopped, countdowns mean nothing */
+  /** no block for 2 minutes (15 empty slots in a row): the chain has stopped, countdowns mean nothing */
   const stalled = $derived(!!live.head && live.now - live.head.ms > 120_000);
 
   // ----- forging health (from missed-slot history) -----
@@ -76,7 +67,7 @@
   const rows = $derived.by(() => {
     if (mode === "order") {
       return slotRows
-        .map(({ slot, pk, st }, i) => ({ pos: i + 1, d: byPk.get(pk.toLowerCase()), key: `s${slot}`, st }))
+        .map(({ slot, pk, st }, i) => ({ pos: i + 1, d: byPk.get(pk), key: `s${slot}`, st }))
         .filter((r) => r.d) as { pos: number; d: Delegate; key: string; st?: RoundStatus }[];
     }
     const src = tab === "active" ? active : tab === "standby" ? standby : resigned;
@@ -105,7 +96,8 @@
     if (r) shownRound = r;
   });
 
-  const pct = (d: Delegate) => `${(d.production?.approval ?? 0).toFixed(2)}%`;
+  /** share of the votes on the seated validators */
+  const pct = (d: Delegate) => (totalActiveVotes > 0n ? `${(Number((BigInt(d.votes) * 1_000_000n) / totalActiveVotes) / 10_000).toFixed(2)}%` : "");
 </script>
 
 <div class="page">
@@ -132,8 +124,8 @@
     <div class="stat">
       <div class="label">Round</div>
       <div class="value">{live.round ? formatInt(live.round.number) : "…"}</div>
-      <div class="sub">{live.round ? `${live.round.count} / ${n} blocks` : ""}</div>
-      {#if live.round}<div class="bar" style="margin-top:6px"><div style="width:{(live.round.count / n) * 100}%"></div></div>{/if}
+      <div class="sub">{live.round ? `${live.round.count} / ${n} blocks` : ""}{#if live.round && !live.round.confirmed}<span class="faint" title="Order drawn from the last round's seats; the round's first block confirms it"> · drawn</span>{/if}</div>
+      {#if live.round}<div class="bar" style="margin-top:6px"><div style="width:{(Math.min(n, Math.max(0, Math.floor(curSlot) - live.round.firstSlot + 1)) / n) * 100}%"></div></div>{/if}
     </div>
     <div class="stat">
       <div class="label">Forging now</div>
@@ -148,8 +140,8 @@
       <div class="label">Forging status</div>
       <div class="health">
         <div title="Forging"><div class="value green">{healthCounts ? healthCounts.forging : "…"}</div><div class="sub">forging</div></div>
-        <div title="Missed their last turn"><div class="value warn">{healthCounts ? healthCounts.missed : "…"}</div><div class="sub">missed</div></div>
-        <div title="Missed several turns in a row over at least ~3.5 minutes"><div class="value red">{healthCounts ? healthCounts["not-forging"] : "…"}</div><div class="sub">dead</div></div>
+        <div title="Missed their last slot"><div class="value warn">{healthCounts ? healthCounts.missed : "…"}</div><div class="sub">missed</div></div>
+        <div title="Missed their slots in two rounds or more in a row"><div class="value red">{healthCounts ? healthCounts["not-forging"] : "…"}</div><div class="sub">dead</div></div>
       </div>
     </div>
     <div class="stat">
@@ -191,10 +183,10 @@
               <th class="c-round">Round</th>
               {#if mode === "order"}<th class="right c-rank">Rank</th>{/if}
               <th class="right c-votes" title="Votes ({SYMBOL})">Votes</th>
-              <th class="right c-pct">%</th>
+              <th class="right c-pct" title="Share of the votes on the {n} seated validators">%</th>
               <th class="right c-voters" title="Wallets voting for the validator">Voters</th>
-              <th class="right c-blocks" title="Blocks produced">Blocks</th>
-              <th class="right c-missed" title="Missed turns in the last {missed.windowHours} hours">Missed</th>
+              <th class="right c-blocks" title="Blocks produced in the last 30 days">Blocks</th>
+              <th class="right c-missed" title="Missed slots in the last {missed.windowHours} hours">Missed</th>
               <th class="right c-last" title="Time since the last forged block">Last</th>
             </tr>
           </thead>
@@ -210,7 +202,7 @@
                 <td class="num faint right">{pos || "–"}</td>
                 <td>
                   <span class="name">
-                    {#if h}<span class="hdot {h}" title={h === "forging" ? "Forging" : h === "missed" ? "Missed its last turn" : h === "unknown" ? "Checking recent blocks…" : "Dead: missed its last turns in a row (several minutes without a block)"}></span>{/if}
+                    {#if h}<span class="hdot {h}" title={h === "forging" ? "Forging" : h === "missed" ? "Missed its last slot" : h === "unknown" ? "Checking recent blocks…" : "Dead: missed its last slots in a row (two rounds or more without a block)"}></span>{/if}
                     <a class="trunc" href="#/wallet/{d.address}" title={d.username}>{d.username}</a>
                   </span>
                 </td>
@@ -218,17 +210,15 @@
                   {#if !st}
                     <span class="faint">–</span>
                   {:else if st.kind === "forged"}
-                    <a class="pill rp green" href="#/block/{st.height}" title={st.blocks > 1 ? `Forged ${st.blocks} blocks this round (extra turns after missed turns); last #${formatInt(st.height)}` : `Forged block #${formatInt(st.height)}`}>{formatInt(st.height)}{#if st.blocks > 1}<span class="times">×{st.blocks}</span>{/if}</a>
+                    <a class="pill rp green" href="#/block/{st.height}" title={`Forged block #${formatInt(st.height)}`}>{formatInt(st.height)}</a>
                   {:else if st.kind === "forging"}
-                    <span class="pill rp accent" title={st.turn > 1 ? `Forging now (turn ${st.turn} this round)` : "Forging now"}><span class="dot pulse"></span>Now{#if st.turn > 1}<span class="times">#{st.turn}</span>{/if}</span>
+                    <span class="pill rp accent" title="Its slot is running now"><span class="dot pulse"></span>Now</span>
                   {:else if st.kind === "late"}
-                    <span class="pill rp warn" title="Its turn timed out, block not seen yet"><span class="dot pulse"></span>Late</span>
-                  {:else if st.kind === "skipped"}
-                    <span class="pill rp" title="Turn passed while another proposer's block was being re-proposed: not a miss">–</span>
+                    <span class="pill rp warn" title="Its slot has ended, block not seen yet"><span class="dot pulse"></span>Late</span>
                   {:else if st.kind === "missed"}
-                    <span class="pill rp red" title={st.misses > 1 ? `Missed ${st.misses} turns this round` : "Missed its turn"}>Missed{#if st.misses > 1}<span class="times">×{st.misses}</span>{/if}</span>
+                    <span class="pill rp red" title="Its slot passed without a block">Missed</span>
                   {:else}
-                    <span class="pill rp" class:accent={st.next} title={(st.turn > 1 ? `Extra turn ${st.turn}: the round runs long after missed turns. ` : "") + (stalled ? "Waiting: the chain has stalled" : st.next ? "Proposes next" : "Expected time until its turn (if every turn before it produces a block)")}>{stalled ? "Waiting" : countdown(slotStartMs(st.slot) - live.now)}{#if st.turn > 1}<span class="times">#{st.turn}</span>{/if}</span>
+                    <span class="pill rp" class:accent={st.next} title={stalled ? "Waiting: the chain has stalled" : st.next ? "Forges next" : "Time until its slot starts (slots are fixed: 8 s each)"}>{stalled ? "Waiting" : countdown(slotStartMs(st.slot) - live.now)}</span>
                   {/if}
                 </td>
                 {#if mode === "order"}<td class="num muted right c-rank">{d.rank}</td>{/if}

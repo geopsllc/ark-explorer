@@ -2,7 +2,7 @@
   import { SYMBOL, TOKEN } from "../lib/site";
 </script>
 
-<!-- The currency name (TARK on the testnet) in ARK red, a little smaller than the number it follows. -->
+<!-- The currency name (ROOT) in the brand colour, a little smaller than the number it follows. -->
 <span class="sym" title={TOKEN}>{SYMBOL}</span>
 
 <style>

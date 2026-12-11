@@ -1,23 +1,28 @@
-// ARK Mainsail testnet only, always through the official public API.
+// Root Explorer: the IceRoot testnet, always through its public API (relay + indexer).
 
-export const TITLE = "Mainsail Explorer";
-export const NETWORK = "Mainsail testnet";
-export const PRIMARY_API = "https://testnet.mainsailhq.com/api";
-/** The transaction pool API (unconfirmed transactions live here, not in the main API). */
-export const POOL_API = "https://testnet.mainsailhq.com/tx/api";
-/** Currency name shown after amounts (the testnet token; the API calls it "ARK", symbol "TѦ"). */
-export const SYMBOL = "TARK";
-export const TOKEN = "TARK";
-/** The node's JSON-RPC endpoint: sees a new block ~8 s before the REST API does (see live.svelte.ts). */
-export const RPC_API = "https://testnet.mainsailhq.com/rpc/api";
+export const TITLE = "Root Explorer";
+export const NETWORK = "IceRoot testnet";
+/** The relay: live state (validators, the round, accounts, names). */
+export const PRIMARY_API = "https://api-testnet.iceroot.com/api";
+/** The indexer: history (blocks, transactions, votes, missed slots) and the block event stream. */
+export const INDEXER_API = "https://api-testnet.iceroot.com/indexer/api";
+/** Every request names the network (Mesh/Rosetta style). */
+export const NETWORK_ID = { blockchain: "iceroot", network: "testnet" };
+/** Currency name shown after amounts (the API's symbol). */
+export const SYMBOL = "ROOT";
+export const TOKEN = "ROOT";
 /**
- * REST requests per minute one browser may send. The testnet REST API enforces no limit
- * (measured Nov 2026: 1,000+ requests a minute were all answered), so this only keeps us polite.
+ * Requests per minute one browser may send. The edge limits each client over a 60 s window (its
+ * number is not published) and the indexer serves at most 3 requests in flight per client, so the
+ * explorer reads as little as it can: live blocks come pushed over the event stream, and round
+ * orders and missed slots are worked out locally.
  */
-export const REQUEST_BUDGET = 600;
-/** JSON-RPC requests per minute (the RPC endpoint allows 150 per IP per 60 s window). */
-export const RPC_BUDGET = 120;
-/** How far back missed blocks are counted. */
+export const REQUEST_BUDGET = 120;
+/** Requests in flight at once (the indexer's per-client limit). */
+export const MAX_IN_FLIGHT = 3;
+/** How far back missed slots are counted. */
 export const MISSED_WINDOW_HOURS = 24;
 /** localStorage key prefix */
-export const STORE = "ark-explorer:mainsail-testnet";
+export const STORE = "root-explorer:testnet";
+/** Genesis hash: cached data from another chain (a reset testnet) is dropped. */
+export const GENESIS_HASH = "355df584875be7a1f2d5c581afc3e6cb161e70fc9ea114922336139c16a9f454";

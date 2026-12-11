@@ -1,84 +1,70 @@
-import { MS_GROUP, MS_TYPE, sameAddress } from "./ms";
+import { sameAddress } from "./ice";
 import type { Block, Transaction } from "./types";
 
-/** Human name of a transaction type (Core-style types the Mainsail adapter decodes calls into, see ms.ts). */
-export function txTypeName(t: Pick<Transaction, "type" | "typeGroup" | "asset">): string {
-  if (t.typeGroup === 1) {
-    switch (t.type) {
-      case 0: return "Transfer";
-      case 1: return "Second signature";
-      case 2: return "Validator registration";
-      case 3: {
-        const v: string[] = t.asset?.votes ?? [];
-        return v[0]?.startsWith("-") ? "Unvote" : "Vote";
-      }
-      case 4: return "Multisignature";
-      case 5: return "IPFS";
-      case 6: return "Multipayment";
-      case 7: return "Validator resignation";
-      case 8: return "HTLC lock";
-      case 9: return "HTLC claim";
-      case 10: return "HTLC refund";
-    }
-  }
-  if (t.typeGroup === MS_GROUP) {
-    switch (t.type) {
-      case MS_TYPE.validatorUpdate: return "Validator update";
-      case MS_TYPE.usernameRegistration: return "Username registration";
-      case MS_TYPE.usernameResignation: return "Username resignation";
-      case MS_TYPE.contractDeployment: return "Contract deployment";
-      case MS_TYPE.tokenTransfer: return "Token transfer";
-      case MS_TYPE.tokenApproval: return "Token approval";
-      default: return "Contract call";
-    }
-  }
-  if (t.typeGroup === 2) {
-    return ["Business registration", "Business resignation", "Business update", "Bridgechain registration", "Bridgechain resignation", "Bridgechain update", "Entity"][t.type] ?? `Magistrate ${t.type}`;
-  }
-  return `Type ${t.typeGroup}/${t.type}`;
+const NAMES: Record<string, string> = {
+  BLOCK: "Block reward",
+  TRANSFER: "Transfer",
+  VOTE: "Vote",
+  VALIDATOR_REGISTER: "Validator registration",
+  VALIDATOR_RESIGN: "Validator resignation",
+  VALIDATOR_UPDATE: "Validator update",
+  SECOND_KEY_REGISTER: "Second key",
+  KEY_ROTATE: "Key rotation",
+  MULTISIG_REGISTER: "Multisignature",
+  NAME_REGISTER: "Name registration",
+  NAME_CLAIM: "Name claim",
+  SHARE_DECLARE: "Sharing declaration",
+  BURN: "Burn",
+  EVIDENCE: "Evidence",
+  GENESIS_ISSUE: "Genesis issue",
+  ASSET_CREATE: "Asset creation",
+  ASSET_EXIT: "Asset exit",
+  ASSET_METADATA_UPDATE: "Asset update",
+  TIME_LOCK_TRANSFER: "Time lock",
+  TIME_LOCK_CLAIM: "Time lock claim",
+  HTLC_LOCK: "HTLC lock",
+  HTLC_CLAIM: "HTLC claim",
+  HTLC_REFUND: "HTLC refund",
+  SWAP: "Swap",
+  AUTHORITY_PROPOSE: "Authority proposal",
+  AUTHORITY_ACCEPT: "Authority accepted",
+  AUTHORITY_CANCEL: "Authority cancelled",
+  AUTHORITY_RENOUNCE: "Authority renounced",
+};
+
+/** Human name of a transaction's kind. */
+export function txTypeName(t: Pick<Transaction, "typeName" | "body">): string {
+  if (t.typeName === "TRANSFER" && (t.body?.outputs?.length ?? 0) > 1) return "Multipayment";
+  if (t.typeName === "VOTE" && !(t.body?.votes?.length ?? t.body?.entries?.length ?? 1)) return "Unvote";
+  return NAMES[t.typeName] ?? t.typeName.toLowerCase().replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 }
 
-/** Total moved by a transaction, in arktoshi (multipayments: sum of payments). */
+/** ROOT moved to others by a transaction (base units). */
 export function txAmount(t: Transaction): bigint {
-  if (t.typeGroup === 1 && t.type === 6) {
-    return ((t.asset?.payments ?? []) as { amount: string }[]).reduce((s, p) => s + BigInt(p.amount), 0n);
-  }
   return BigInt(t.amount ?? "0");
 }
 
-/** Signed amount from the point of view of `me` (wallet pages). */
+/** Signed ROOT change of `me` from a transaction (the fee included for the sender). */
 export function txAmountFor(t: Transaction, me: string): bigint {
-  const out = sameAddress(t.sender, me);
-  if (t.typeGroup === 1 && t.type === 6) {
-    const payments = (t.asset?.payments ?? []) as { amount: string; recipientId: string }[];
-    const mine = payments.filter((p) => sameAddress(p.recipientId, me)).reduce((s, p) => s + BigInt(p.amount), 0n);
-    if (!out) return mine;
-    const sum = payments.reduce((s, p) => s + BigInt(p.amount), 0n);
-    return -(sum - mine);
-  }
-  const amt = BigInt(t.amount ?? "0");
-  if (out && sameAddress(t.recipient, me)) return 0n;
-  if (out) return -amt;
-  return sameAddress(t.recipient, me) ? amt : 0n;
+  let sum = 0n;
+  for (const o of t.ops) if (o.amount && sameAddress(o.address, me) && (!o.assetId || /^0+$/.test(o.assetId))) sum += BigInt(o.amount);
+  // the fee is shown in its own column
+  if (sameAddress(t.sender, me)) sum += BigInt(t.fee || "0");
+  return sum;
 }
 
-/** Vote targets (validator addresses; "" for an unvote, which names nobody) with their sign. */
-export function txVotes(t: Transaction): { sign: "+" | "-"; publicKey: string }[] {
-  return ((t.asset?.votes ?? []) as string[]).map((v) => ({ sign: v[0] as "+" | "-", publicKey: v.slice(1) }));
+/** The validators a vote names, with basis points (an empty list withdraws the vote). */
+export function txVotes(t: Transaction): { validator: string; basisPoints: number }[] {
+  const list: any[] = t.body?.votes ?? t.body?.entries ?? [];
+  return list.map((v) => ({ validator: String(v.validator ?? v.name ?? ""), basisPoints: Number(v.basis_points ?? v.basisPoints ?? 0) }));
 }
 
 /** True when the transaction touches `address`. */
 export function involves(t: Transaction, address: string): boolean {
-  if (sameAddress(t.sender, address) || sameAddress(t.recipient, address) || sameAddress(t.deployedContract, address)) return true;
-  if (sameAddress(t.asset?.token?.to, address)) return true;
-  return ((t.asset?.payments ?? []) as { recipientId: string }[]).some((p) => sameAddress(p.recipientId, address));
+  return sameAddress(t.sender, address) || t.ops.some((o) => sameAddress(o.address, address));
 }
 
-/**
- * Transactions read through /blocks/{id}/transactions come without `timestamp` (and with
- * confirmations 0), unlike /transactions. A transaction's time is its block's time, so fill both
- * from the block.
- */
+/** A transaction's time is its block's time. */
 export function inBlock(txs: Transaction[], block: Block): Transaction[] {
   for (const t of txs) {
     t.height = block.height;

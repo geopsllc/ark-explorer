@@ -1,39 +1,27 @@
-import { ApiError, get } from "./api";
-import { delegateByName, delegateByPk } from "./delegates.svelte";
+import { indexer, notFound, relay } from "./api";
+import { delegateByName } from "./delegates.svelte";
 import { knownByName } from "./known.svelte";
+
+/** IceRoot addresses: bech32m with the testnet prefix tice1 (63 characters). */
+export const ADDRESS = /^tice1[02-9ac-hj-np-z]{58}$/;
 
 /** Resolve a search string to a route, or null. */
 export async function search(input: string): Promise<string | null> {
   const q = input.trim();
-  if (q.toLowerCase() === "shares") return "#/shares";
   if (!q) return null;
-  // 0x address (validators and wallets); a legacy ARK address (base58) opens its cold wallet
-  if (/^0x[0-9a-fA-F]{40}$/.test(q)) return `#/wallet/${delegateByPk(q)?.address ?? q}`;
-  if (/^[1-9A-HJ-NP-Za-km-z]{25,35}$/.test(q) && !/^\d+$/.test(q)) return `#/wallet/${q}`;
+  if (ADDRESS.test(q.toLowerCase())) return `#/wallet/${q.toLowerCase()}`;
   if (/^\d+$/.test(q)) return `#/block/${q}`;
-  if (/^(0x)?0[23][0-9a-fA-F]{64}$/.test(q)) {
-    // a public key: its wallet
-    try {
-      const body = await get(`/wallets?publicKey=${q.replace(/^0x/, "").toLowerCase()}&limit=1`);
-      if (body.data?.[0]?.address) return `#/wallet/${body.data[0].address}`;
-    } catch {
-      /* not a known key */
-    }
-    return null;
-  }
   if (/^(0x)?[0-9a-fA-F]{64}$/.test(q)) {
     const id = q.replace(/^0x/, "").toLowerCase();
+    const t = await indexer("/search/transactions", { transaction_identifier: { hash: id }, limit: 1 });
+    // a block's hash also finds its block-level transaction
+    const hit = (t.transactions ?? [])[0];
+    if (hit && hit.transaction?.metadata?.kind !== "block") return `#/transaction/${id}`;
     try {
-      await get(`/transactions/${id}`);
-      return `#/transaction/${id}`;
-    } catch (e) {
-      if (!(e instanceof ApiError) || e.status !== 404) throw e;
-    }
-    try {
-      await get(`/blocks/${id}`);
+      await indexer("/block", { block_identifier: { hash: id } });
       return `#/block/${id}`;
     } catch (e) {
-      if (!(e instanceof ApiError) || e.status !== 404) throw e;
+      if (!notFound(e)) throw e;
     }
     return null;
   }
@@ -41,13 +29,14 @@ export async function search(input: string): Promise<string | null> {
   if (d) return `#/wallet/${d.address}`;
   const k = knownByName(q);
   if (k) return `#/wallet/${k.address}`;
-  // a username (any wallet can have one), or the directory is still loading: ask the API
-  if (/^[a-z0-9_]{1,20}$/i.test(q)) {
+  // a name any account can hold
+  if (/^[a-z0-9_.-]{1,32}$/i.test(q)) {
     try {
-      const body = await get(`/wallets/${encodeURIComponent(q.toLowerCase())}`);
-      return `#/wallet/${body.data.address}`;
+      const r = await relay("/name", { name: q.toLowerCase() });
+      const holder = r.name?.holder ?? r.holder;
+      return holder ? `#/wallet/${holder}` : null;
     } catch (e) {
-      if (e instanceof ApiError && (e.status === 404 || e.status === 422)) return null;
+      if (notFound(e) || (e as any)?.status === 400) return null;
       throw e;
     }
   }
