@@ -210,11 +210,11 @@
         <table class="dense" class:rank={mode === "rank"}>
           <thead>
             <tr>
-              <th class="right" title={mode === "order" ? "Position in this round" : "Seat in this round (seats change one per election check)"}>#</th>
-              <th class="right c-vr" title="Rank by votes (at the round's start)">Rank</th>
+              <th class="narrow" title={mode === "order" ? "Position in this round" : "Seat in this round (seats change one per election check)"}>#</th>
+              <th class="narrow c-vr" title="Rank by votes (at the round's start)">Rank</th>
               <th>Validator</th>
               <th class="c-round">Round</th>
-              {#if mode === "order"}<th class="right c-rank" title="Seat in this round">Seat</th>{/if}
+              {#if mode === "order"}<th class="narrow c-rank" title="Seat in this round">Seat</th>{/if}
               <th class="right c-votes" title="Votes ({SYMBOL})">Votes</th>
               <th class="right c-pct" title="Share of the votes on the {n} seated validators">%</th>
               <th class="right c-voters" title="Wallets voting for the validator">Voters</th>
@@ -233,9 +233,9 @@
                 class:flash={st?.kind === "forged" && st.height === live.head?.height}
                 class:dim={mode === "order" && st?.kind === "forged"}
               >
-                <td class="num faint right">{pos || "–"}</td>
+                <td class="num faint narrow">{pos || "–"}</td>
                 <td
-                  class="num right c-vr"
+                  class="num narrow c-vr"
                   class:muted={!off}
                   class:warn={off}
                   title={off ? (d.seated ? `Out-ranked: ${d.voteRank} by votes, still seated until an election check swaps it out` : `Ranks ${d.voteRank} by votes: waits for an election check to take a seat`) : "Rank by votes"}
@@ -262,7 +262,7 @@
                     <span class="pill rp" class:accent={st.next} title={stalled ? "Waiting: the chain has stalled" : st.next ? "Forges next" : "Time until its slot starts (slots are fixed: 8 s each)"}>{stalled ? "Waiting" : countdown(slotStartMs(st.slot) - live.now)}</span>
                   {/if}
                 </td>
-                {#if mode === "order"}<td class="num muted right c-rank">{d.rank}</td>{/if}
+                {#if mode === "order"}<td class="num muted narrow c-rank">{d.rank}</td>{/if}
                 <td class="right c-votes">{arkCompact(d.votes)}<Sym /></td>
                 <td class="right muted c-pct">{pct(d)}</td>
                 <td class="right c-voters">{dir.voters[d.publicKey] !== undefined ? formatInt(dir.voters[d.publicKey]) : ""}{#if dir.voters[d.publicKey] === undefined}<span class="skeleton" style="width:30px"></span>{/if}</td>
@@ -364,6 +364,16 @@
       justify-content: space-between;
       column-gap: 6px;
     }
+  }
+  /* #, Rank and Seat: as narrow as their heading or a 3-digit value, centred */
+  table th.narrow,
+  table td.narrow {
+    width: 1%;
+    min-width: 4ch;
+    padding-left: 6px;
+    padding-right: 6px;
+    text-align: center;
+    white-space: nowrap;
   }
   .swaps {
     padding: 10px 16px;
