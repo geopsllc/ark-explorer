@@ -293,6 +293,8 @@ interface MissedEvent {
   slot: number;
   /** validator address */
   pk: string;
+  /** height of the block after the gap */
+  h?: number;
 }
 interface ScanState {
   /** heights up to this one are covered (missed slots are listed by the block after the gap) */
@@ -318,7 +320,8 @@ export const missed = $state({
   current: false,
 });
 
-const scanKey = () => `${STORE}:missed`;
+// v2: the first version could record false misses (see advanceTo); their caches are dropped
+const scanKey = () => `${STORE}:missed2`;
 let scan: ScanState | null = null;
 const windowMs = () => MISSED_WINDOW_HOURS * 3600_000;
 
@@ -353,7 +356,7 @@ async function fetchMissed(after: number | null, fromMs: number): Promise<{ even
     const r = await indexer("/search/missed-slots", body, "bulk");
     tip ||= Number(r.block_identifier?.index ?? 0);
     for (const m of (r.missed_slots ?? []) as any[]) {
-      events.push({ ms: Number(m.time_ms), slot: Number(m.slot), pk: String(m.validator?.address ?? "") });
+      events.push({ ms: Number(m.time_ms), slot: Number(m.slot), pk: String(m.validator?.address ?? ""), h: Number(m.next_block_identifier?.index ?? 0) || undefined });
     }
     if (r.next_offset === undefined || r.next_offset === null) break;
     offset = Number(r.next_offset);
@@ -365,6 +368,21 @@ let scanning = false;
 let queue: Promise<unknown> = Promise.resolve();
 const enqueue = (fn: () => Promise<void>) => (queue = queue.then(fn).catch(() => {}));
 
+/**
+ * Move the scan's mark (height and its slot) up to `tip`, as far as a block whose slot is known: the
+ * newest live block at or below it. Never the height without its slot: the next live block would
+ * then look like it followed a gap, and that gap would be counted as missed slots. Blocks between
+ * the mark and `tip` are worked out locally later (their gaps are already listed: no duplicates).
+ */
+function advanceTo(tip: number) {
+  if (!scan) return;
+  const b = live.blocks.find((x) => x.height <= tip); // newest first
+  if (b && b.height > scan.hi) {
+    scan.hi = b.height;
+    scan.hiSlot = b.slot;
+  }
+}
+
 /** The scan from the cache, or the whole window. Then catch up with what is new. */
 async function catchUp() {
   if (!live.tip) return;
@@ -372,29 +390,47 @@ async function catchUp() {
   const fromMs = nowMs() - windowMs();
   const fresh = !scan || scan.hi < live.tip.height - 3 * 3600 / chain.blocktime; // more than 3 h behind: start over
   const { events, tip } = await fetchMissed(fresh ? null : scan!.hi, fromMs);
-  const tipBlock = live.blocks.find((b) => b.height === tip);
-  if (fresh) scan = { hi: tip, hiSlot: tipBlock?.slot ?? slotOf(nowMs()), fromMs, events };
-  else {
+  if (fresh) {
+    const b = live.blocks.find((x) => x.height <= tip);
+    if (!b) return; // no live block to mark from yet: the next try will have one
+    scan = { hi: b.height, hiSlot: b.slot, fromMs, events };
+  } else {
     const have = new Set(scan!.events.map((e) => e.slot));
     scan!.events.push(...events.filter((e) => !have.has(e.slot)));
-    scan!.hi = Math.max(scan!.hi, tip);
-    if (tipBlock) scan!.hiSlot = tipBlock.slot;
+    advanceTo(tip);
   }
   recount();
   // blocks that arrived meanwhile (their gaps are worked out locally)
   extend(live.blocks.filter((b) => b.height > scan!.hi).reverse());
 }
 
+/**
+ * The indexer's list is the truth: every 10 minutes the window is read again (one request, more
+ * only with over 100 misses) and replaces every locally worked-out miss it covers.
+ */
+async function reconcile() {
+  if (!scan || !live.tip) return;
+  const { events, tip } = await fetchMissed(null, nowMs() - windowMs());
+  if (!scan) return;
+  const local = scan.events.filter((e) => (e.h !== undefined ? e.h > tip : e.slot > scan!.hiSlot));
+  const have = new Set(events.map((e) => e.slot));
+  scan.events = [...events, ...local.filter((e) => !have.has(e.slot))];
+  advanceTo(tip);
+  recount();
+}
+
 /** Gaps between consecutive live blocks are missed slots. */
 function extend(blocks: { height: number; slot: number }[]): boolean {
   if (!scan) return false;
+  const have = new Set(scan.events.map((e) => e.slot));
   for (const b of blocks) {
     if (b.height <= scan.hi) continue;
     if (b.height !== scan.hi + 1) return false;
     for (let s = scan.hiSlot + 1; s < b.slot; s++) {
+      if (have.has(s)) continue;
       const o = cachedRound(roundOfSlot(s));
       const pk = o?.order[s - roundFirstSlot(o.round)];
-      if (pk) scan.events.push({ ms: chain.epochMs + s * chain.blocktime * 1000, slot: s, pk });
+      if (pk) scan.events.push({ ms: chain.epochMs + s * chain.blocktime * 1000, slot: s, pk, h: b.height });
     }
     scan.hi = b.height;
     scan.hiSlot = b.slot;
@@ -407,6 +443,11 @@ export async function startMissedScan() {
   missed.windowHours = MISSED_WINDOW_HOURS;
   if (!live.tip || scanning) return;
   scanning = true;
+  try {
+    localStorage.removeItem(`${STORE}:missed`); // the v1 cache (could hold false misses)
+  } catch {
+    /* storage disabled */
+  }
   scan = load<ScanState>(scanKey());
   if (!scan || typeof scan.hiSlot !== "number" || scan.hi > live.tip.height) scan = null;
   await enqueue(catchUp);
@@ -427,6 +468,9 @@ export async function startMissedScan() {
     recount(); // old events fall out of the window
     if (scan && live.tip && live.tip.height - scan.hi > 1 && !document.hidden) void enqueue(catchUp);
   }, 60_000);
+  setInterval(() => {
+    if (!document.hidden) void enqueue(reconcile);
+  }, 10 * 60_000);
 }
 
 /**
