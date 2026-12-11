@@ -290,8 +290,14 @@ async function withTransactions(blocks: Block[], priority: "interactive" | "live
 }
 
 // Events are applied in order, one at a time (a block with transactions waits for its /block read).
+// A task that takes too long is let go after TASK_LIMIT_MS, so one slow read can never hold every
+// later block back (its result still lands if it comes: applying a block twice is a no-op).
 let queue: Promise<unknown> = Promise.resolve();
-const enqueue = (fn: () => Promise<void>) => (queue = queue.then(fn).catch((e) => console.warn(e)));
+const TASK_LIMIT_MS = 30_000;
+const enqueue = (fn: () => Promise<void>) =>
+  (queue = queue
+    .then(() => Promise.race([fn(), new Promise((_, no) => setTimeout(() => no(new Error("block task timed out")), TASK_LIMIT_MS))]))
+    .catch((e) => console.warn(e)));
 
 async function onApplied(d: any) {
   noteArrival(Number(d.timestamp));
@@ -410,8 +416,55 @@ function resume() {
   });
 }
 
+/**
+ * Stream watchdog. A stream can fall silent while the browser still holds it open (no error, so no
+ * reconnect): blocks stop, slots turn "missed" and the chain looks stalled. So when a slot has
+ * passed its grace without its block, the indexer is asked directly (one read); if it has newer
+ * blocks, the stream was silent: it is reopened and the hole read. A real miss costs that one read;
+ * a real stall is checked every 8 s at first, then every 30 s.
+ */
+let probing = false;
+let lastProbe = 0;
+let emptyProbes = 0;
+async function probe() {
+  if (!live.tip) return;
+  probing = true;
+  lastProbe = Date.now();
+  const tip = live.tip.height;
+  try {
+    const blocks = await blocksBetween(tip + 1, undefined, "interactive");
+    if (!blocks.length) {
+      emptyProbes++;
+      return;
+    }
+    emptyProbes = 0;
+    if (live.tip && live.tip.height === tip) {
+      console.warn(`The block stream fell silent (${blocks.length} newer block(s) on the indexer); reconnecting`);
+      closeStream();
+      openStream();
+      resume();
+    }
+  } catch {
+    // the indexer did not answer: try again on the next tick past the interval
+  } finally {
+    probing = false;
+  }
+}
+function watchdog() {
+  if (!live.tip || probing || live.catchingUp || document.hidden) return;
+  // the slot after the tip has ended and its grace has passed (the same moment it turns "missed")
+  if (slotOf(live.now - 3000) < live.tip.slot + 2) {
+    emptyProbes = 0;
+    return;
+  }
+  if (Date.now() - lastProbe >= (emptyProbes >= 3 ? 30_000 : 8_000)) void probe();
+}
+
 // ---------- the event stream ----------
 let es: EventSource | null = null;
+/** dev only: streams told to ignore their events, to test the watchdog (window.__muteStream()) */
+const devMuted = new WeakSet<EventSource>();
+if (import.meta.env.DEV) (window as any).__muteStream = () => es && devMuted.add(es);
 let lastEventAt = 0;
 let hiddenSince = 0;
 
@@ -427,7 +480,9 @@ function openStream() {
     // a newer block can exist: a slot after the tip's has ended)
     resume();
   });
+  const stream = es;
   es.addEventListener("block.applied", (ev) => {
+    if (devMuted.has(stream)) return; // dev: a stream made silent on purpose (watchdog test)
     lastEventAt = Date.now();
     const d = JSON.parse((ev as MessageEvent).data);
     void enqueue(() => onApplied(d));
@@ -467,6 +522,7 @@ export async function startLive() {
       lastSlot = s;
       if (live.round && roundOfSlot(s) !== live.round.number) showRound(s);
     }
+    watchdog();
     if (es && es.readyState === EventSource.CLOSED) {
       live.status = "offline";
       closeStream();
