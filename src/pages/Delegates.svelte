@@ -210,7 +210,7 @@
         <table class="dense" class:rank={mode === "rank"}>
           <thead>
             <tr>
-              <th class="narrow" title={mode === "order" ? "Position in this round" : "Seat in this round (seats change one per election check)"}>#</th>
+              <th class="narrow" title={mode === "order" ? "Position in this round" : "Seat in this round (seats change one per election check)"}>{mode === "order" ? "#" : "Seat"}</th>
               {#if mode === "order"}<th class="narrow c-rank" title="Seat in this round">Seat</th>{/if}
               <th class="narrow c-vr" title="Rank by votes (at the round's start)">Rank</th>
               <th>Validator</th>
