@@ -29,7 +29,7 @@ import { indexer, relay } from "./api";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
 import { cachedRound, chain, roundFirstSlot, roundOfSlot, slotOf, type RoundOrder } from "./chain";
 import { healthFromStreak, slotStatus } from "./roundview";
-import { live, nowMs, onNewBlocks } from "./live.svelte";
+import { firstLoad, live, nowMs, onNewBlocks } from "./live.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
 import { mapSnapshotValidator, mapSummary } from "./ice";
@@ -179,7 +179,8 @@ export function startDirectory() {
   }
   const fresh = cached && Date.now() - cached.at < 5 * 60_000;
   const reload = (p: "interactive" | "background") => loadAll(p).catch(() => setTimeout(() => reload("background"), 15_000));
-  if (!fresh) reload(cached ? "background" : "interactive");
+  // the blocks first: they and the snapshot share the indexer's one heavy-read lane
+  if (!fresh) void firstLoad.then(() => reload(cached ? "background" : "interactive"));
   setInterval(() => {
     if (!document.hidden) reload("background");
   }, DIRECTORY_TTL);

@@ -76,7 +76,13 @@ export const live = $state({
   /** ROOT supply in base units, as of supplyHeight; kept current from each block's reward and burned fees */
   supply: null as bigint | null,
   supplyHeight: 0,
+  /** reading blocks missed while the tab was away: an old tip then means "behind", not "stalled" */
+  catchingUp: false,
 });
+
+/** Resolves once the first block window is in (the directory waits for it: blocks go first). */
+let firstLoadDone: () => void = () => {};
+export const firstLoad = new Promise<void>((r) => (firstLoadDone = r));
 
 type Listener = (blocks: Block[], txs: Transaction[]) => void;
 const listeners = new Set<Listener>();
@@ -253,31 +259,34 @@ function eventBlock(d: any): Block {
 }
 
 /** Blocks between `from` and `to` (inclusive, at most 100) from the indexer, oldest first. */
-async function blocksBetween(from: number, to: number, priority: "interactive" | "live" | "background"): Promise<Block[]> {
-  const r = await indexer("/search/blocks", { min_block: from, max_block: to, limit: 100 }, priority);
-  const tip = Number(r.block_identifier?.index ?? to);
+/**
+ * Blocks from `from` up to `to`, or up to the newest when `to` is left out. A `max_block` past the
+ * indexer's own tip is refused (503 "indexer_behind", retried for seconds), so the open-ended
+ * read sends `min_block` only (the newest 100 at most, newest first).
+ */
+async function blocksBetween(from: number, to: number | undefined, priority: "interactive" | "live" | "background"): Promise<Block[]> {
+  const body: Record<string, number> = { min_block: from, limit: 100 };
+  if (to !== undefined) body.max_block = to;
+  const r = await indexer("/search/blocks", body, priority);
+  const tip = Number(r.block_identifier?.index ?? to ?? from);
   return ((r.blocks ?? []) as any[]).map((b) => mapSummary(b, tip)).sort((a, b) => a.height - b.height);
 }
 
 /** Full block (fees, burned fees, transactions) for the blocks that have transactions. */
-async function withTransactions(blocks: Block[], priority: "live" | "background"): Promise<{ blocks: Block[]; txs: Transaction[] }> {
-  const txs: Transaction[] = [];
-  const out: Block[] = [];
-  for (const b of blocks) {
-    if (!b.transactions) {
-      out.push(b);
-      continue;
-    }
-    try {
-      const r = await indexer("/block", { block_identifier: { index: b.height } }, priority);
-      const full = mapBlock(r.block);
-      out.push(full.block);
-      txs.push(...full.txs);
-    } catch {
-      out.push(b);
-    }
-  }
-  return { blocks: out, txs };
+async function withTransactions(blocks: Block[], priority: "interactive" | "live" | "background"): Promise<{ blocks: Block[]; txs: Transaction[] }> {
+  // read in parallel (the api queue keeps 3 in flight), kept in block order
+  const read = await Promise.all(
+    blocks.map(async (b) => {
+      if (!b.transactions) return { block: b, txs: [] as Transaction[] };
+      try {
+        const r = await indexer("/block", { block_identifier: { index: b.height } }, priority);
+        return mapBlock(r.block);
+      } catch {
+        return { block: b, txs: [] as Transaction[] };
+      }
+    }),
+  );
+  return { blocks: read.map((r) => r.block), txs: read.flatMap((r) => r.txs) };
 }
 
 // Events are applied in order, one at a time (a block with transactions waits for its /block read).
@@ -326,13 +335,13 @@ function onReverted(d: any) {
 }
 
 /** Read the blocks after the tip up to `to` (or the latest), in pages of 100. */
-async function catchUp(to?: number) {
+async function catchUp(to?: number, priority: "interactive" | "background" = "background") {
   for (let i = 0; i < 20 && live.tip; i++) {
     const from = live.tip.height + 1;
     if (to !== undefined && from > to) return;
-    const blocks = await blocksBetween(from, to ?? from + 99, "background");
+    const blocks = await blocksBetween(from, to !== undefined ? Math.min(to, from + 99) : undefined, priority);
     if (!blocks.length) return;
-    const full = await withTransactions(blocks, "background");
+    const full = await withTransactions(blocks, priority);
     applyBlocks(full.blocks, full.txs);
     if (blocks.length < 100) return;
   }
@@ -382,6 +391,25 @@ async function resync() {
     .catch(() => {});
 }
 
+/**
+ * Back on the tab (or the stream came back): read what was missed at once, at the front of the
+ * queue, without waiting for the stream to reconnect; until then the page says it is catching up.
+ */
+function resume() {
+  if (!live.tip || live.catchingUp) return;
+  if (slotOf(nowMs() - 3000) <= live.tip.slot) return; // nothing newer can exist yet
+  live.catchingUp = true;
+  const behind = (nowMs() - live.tip.timestamp.unix * 1000) / (chain.blocktime * 1000);
+  void enqueue(async () => {
+    try {
+      if (behind > KEEP_BLOCKS) await resync();
+      else await catchUp(undefined, "interactive");
+    } finally {
+      live.catchingUp = false;
+    }
+  });
+}
+
 // ---------- the event stream ----------
 let es: EventSource | null = null;
 let lastEventAt = 0;
@@ -397,9 +425,7 @@ function openStream() {
     // events missed while the stream was down: the browser resumes from the last id it saw, but
     // a first connection starts at the newest event, so close any hole behind the tip (only when
     // a newer block can exist: a slot after the tip's has ended)
-    void enqueue(async () => {
-      if (live.tip && slotOf(nowMs() - 3000) > live.tip.slot) await catchUp();
-    });
+    resume();
   });
   es.addEventListener("block.applied", (ev) => {
     lastEventAt = Date.now();
@@ -456,12 +482,9 @@ export async function startLive() {
       }, 60_000);
     } else {
       hiddenSince = 0;
-      if (!es && live.tip) {
-        // long away: reload the window if the hole is bigger than it, else read the hole
-        const behind = (nowMs() - live.tip.timestamp.unix * 1000) / (chain.blocktime * 1000);
-        if (behind > KEEP_BLOCKS) void enqueue(() => resync());
-        openStream();
-      }
+      // read the hole now (a throttled tab may be behind even with its stream open), then reconnect
+      resume();
+      if (!es) openStream();
     }
   });
 
@@ -469,6 +492,7 @@ export async function startLive() {
     try {
       await resync();
       live.status = "live";
+      firstLoadDone();
       break;
     } catch (e: any) {
       live.status = e instanceof RateLimitError ? "rate-limited" : "offline";

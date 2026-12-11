@@ -44,7 +44,7 @@
   const nextUp = $derived(live.round && !nextIsNewRound ? byPk.get(forgerOf(live.round, nextSlot) ?? "") : undefined);
   const slotLeft = $derived(slotStartMs(nextSlot) - live.now);
   /** no block for 2 minutes (15 empty slots in a row): the chain has stopped, countdowns mean nothing */
-  const stalled = $derived(!!live.head && live.now - live.head.ms > 120_000);
+  const stalled = $derived(!live.catchingUp && !!live.head && live.now - live.head.ms > 120_000);
 
   // ----- forging health (from missed-slot history) -----
   const health = (d: Delegate) => forgingHealth(d);
