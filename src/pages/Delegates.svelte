@@ -12,7 +12,7 @@
   type Mode = "rank" | "order";
   type Tab = "active" | "standby" | "resigned";
 
-  let mode = $state<Mode>("rank"); // always opens in Rank View
+  let mode = $state<Mode>("rank"); // always opens in Seat View
   let tab = $state<Tab>("active");
   let filter = $state("");
   let page = $state(1);
@@ -32,7 +32,7 @@
 
   // ----- round status (rules and edge cases in lib/roundview.ts) -----
   type RoundStatus = TurnStatus;
-  /** Rank View: one status per validator */
+  /** Seat View: one status per validator */
   const roundStatus = $derived(live.round ? validatorStatus(live.round, curSlot, tipSlot, blockMs) : new Map<string, TurnStatus>());
   const roundStatusOf = (address: string) => roundStatus.get(address);
   /** Forging View: the round's 53 slots */
@@ -131,7 +131,7 @@
       <span class="pill supply" title="Total supply, updated with every block">Supply <b class="num">{arkCompact(live.supply)}<Sym /></b></span>
     {/if}
     <div class="seg" role="tablist" aria-label="Order">
-      <button class:on={mode === "rank"} onclick={() => (mode = "rank")}>Rank View</button>
+      <button class:on={mode === "rank"} onclick={() => (mode = "rank")}>Seat View</button>
       <button class:on={mode === "order"} onclick={() => (mode = "order")}>Forging View</button>
     </div>
   </div>
@@ -433,7 +433,7 @@
   .c-round {
     text-align: center;
   }
-  /* phones: Forging View keeps the round pills, Rank View keeps the votes instead */
+  /* phones: Forging View keeps the round pills, Seat View keeps the votes instead */
   @media (max-width: 480px) {
     .c-votes {
       display: none;

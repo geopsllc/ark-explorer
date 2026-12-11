@@ -16,8 +16,8 @@ its own branch.
 
 ## Features
 
-- **Validators**: one live table combining a validator list and a validator monitor. Switch between **Rank View** (by
-  rank) and **Forging View** (this round's 53 slots in time order). For each validator it shows:
+- **Validators**: one live table combining a validator list and a validator monitor. Switch between **Seat View** (by
+  seat) and **Forging View** (this round's 53 slots in time order). For each validator it shows:
   - this round's slot: forged (with the block number), forging now, late, a countdown to its slot, or missed
   - votes and their share of the seated validators' votes
   - voter count
