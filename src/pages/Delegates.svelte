@@ -211,10 +211,10 @@
           <thead>
             <tr>
               <th class="narrow" title={mode === "order" ? "Position in this round" : "Seat in this round (seats change one per election check)"}>#</th>
+              {#if mode === "order"}<th class="narrow c-rank" title="Seat in this round">Seat</th>{/if}
               <th class="narrow c-vr" title="Rank by votes (at the round's start)">Rank</th>
               <th>Validator</th>
               <th class="c-round">Round</th>
-              {#if mode === "order"}<th class="narrow c-rank" title="Seat in this round">Seat</th>{/if}
               <th class="right c-votes" title="Votes ({SYMBOL})">Votes</th>
               <th class="right c-pct" title="Share of the votes on the {n} seated validators">%</th>
               <th class="right c-voters" title="Wallets voting for the validator">Voters</th>
@@ -234,6 +234,7 @@
                 class:dim={mode === "order" && st?.kind === "forged"}
               >
                 <td class="num faint narrow">{pos || "–"}</td>
+                {#if mode === "order"}<td class="num muted narrow c-rank">{d.rank}</td>{/if}
                 <td
                   class="num narrow c-vr"
                   class:muted={!off}
@@ -262,7 +263,6 @@
                     <span class="pill rp" class:accent={st.next} title={stalled ? "Waiting: the chain has stalled" : st.next ? "Forges next" : "Time until its slot starts (slots are fixed: 8 s each)"}>{stalled ? "Waiting" : countdown(slotStartMs(st.slot) - live.now)}</span>
                   {/if}
                 </td>
-                {#if mode === "order"}<td class="num muted narrow c-rank">{d.rank}</td>{/if}
                 <td class="right c-votes">{arkCompact(d.votes)}<Sym /></td>
                 <td class="right muted c-pct">{pct(d)}</td>
                 <td class="right c-voters">{dir.voters[d.publicKey] !== undefined ? formatInt(dir.voters[d.publicKey]) : ""}{#if dir.voters[d.publicKey] === undefined}<span class="skeleton" style="width:30px"></span>{/if}</td>
