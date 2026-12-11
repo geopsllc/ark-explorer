@@ -122,7 +122,7 @@
 <header>
   <div class="inner">
     <a class="brand" href="#/">
-      <svg viewBox="0 0 64 64" width="26" height="26" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1FA99B"/><g fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M32 12v22"/><path d="M32 34c0 8-7 10-13 17"/><path d="M32 34v18"/><path d="M32 34c0 8 7 10 13 17"/><path d="M32 22l-8-6M32 22l8-6"/></g></svg>
+      <img src="./favicon.svg" width="26" height="26" alt="" />
       <span>{TITLE}</span><span class="net" title={NETWORK}>testnet</span>
     </a>
     <nav>

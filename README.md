@@ -107,7 +107,7 @@ changing them needs a rebuild:
 |---|---|---|
 | `TITLE` | `Root Explorer` | Name shown in the header. The browser tab title is in `index.html`. |
 | `PRIMARY_API` / `INDEXER_API` | `https://api-testnet.iceroot.com/api`, `…/indexer/api` | The relay and the indexer. |
-| `SYMBOL` | `ROOT` | Currency name shown after amounts. |
+| `SYMBOL` | `TɌ` | Currency sign shown after amounts (`Ɍ` for ROOT, `TɌ` for testnet ROOT). |
 | `REQUEST_BUDGET` | `120` | Requests per minute one browser may send. |
 | `MAX_IN_FLIGHT` | `3` | Requests in flight at once (the indexer's per-client limit). |
 | `MISSED_WINDOW_HOURS` | `24` | How far back missed slots are counted. |

@@ -1,1 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1FA99B"/><g fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M32 12v22"/><path d="M32 34c0 8-7 10-13 17"/><path d="M32 34v18"/><path d="M32 34c0 8 7 10 13 17"/><path d="M32 22l-8-6M32 22l8-6"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 64 896 896">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#34343B"/><stop offset="1" stop-color="#1B1B1F"/></linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#A8D8FF"/><stop offset="1" stop-color="#3E8FD9"/></linearGradient>
+    <linearGradient id="glyph" gradientUnits="userSpaceOnUse" x1="0" y1="340" x2="0" y2="690"><stop offset="0" stop-color="#9AD0FF"/><stop offset="1" stop-color="#73BFFF"/></linearGradient>
+  </defs>
+  <!-- the Ɍ unit sign in a coin ring: an original mark, no IceRoot artwork -->
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
+  <rect x="65.5" y="65.5" width="893" height="893" rx="198.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="3"/>
+  <circle cx="512" cy="512" r="300" fill="#73BFFF" fill-opacity="0.06"/>
+  <circle cx="512" cy="512" r="300" fill="none" stroke="url(#ring)" stroke-width="30"/>
+  <circle cx="512" cy="512" r="252" fill="none" stroke="#73BFFF" stroke-opacity="0.25" stroke-width="6" stroke-dasharray="4 22"/>
+  <g fill="none" stroke="url(#glyph)" stroke-width="66" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M452 352 V680"/>
+    <path d="M452 352 H560 A92 92 0 0 1 560 536 H452"/>
+    <path d="M548 536 L640 680"/>
+  </g>
+  <path d="M372 612 H540" stroke="#4ADE80" stroke-width="40" stroke-linecap="round"/>
+</svg>

@@ -9,7 +9,8 @@ export const INDEXER_API = "https://api-testnet.iceroot.com/indexer/api";
 /** Every request names the network (Mesh/Rosetta style). */
 export const NETWORK_ID = { blockchain: "iceroot", network: "testnet" };
 /** Currency name shown after amounts (the API's symbol). */
-export const SYMBOL = "ROOT";
+/** The currency sign: Ɍ for ROOT, TɌ for testnet ROOT. */
+export const SYMBOL = "TɌ";
 export const TOKEN = "ROOT";
 /**
  * Requests per minute one browser may send. The edge limits each client over a 60 s window (its
