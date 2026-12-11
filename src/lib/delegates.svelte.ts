@@ -239,8 +239,8 @@ function applySeats(force = false) {
     dir.list = sortList([...dir.list]);
     index();
   }
-  // a new round's vote ranks: read the snapshot again if anything could have moved them
-  if (newRound && stale && !reloading) {
+  // every round start: read the snapshot again (the vote ranks and the seating queue are the round's)
+  if (newRound && !reloading && (stale || (r.firstHeight > 0 && snapshotHeight < r.firstHeight))) {
     stale = false;
     reloading = true;
     loadAll("background")

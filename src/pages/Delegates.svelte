@@ -104,11 +104,35 @@
     const c = nextCheckRound(r);
     return c === r && (live.round?.count ?? 0) > 0 ? c + chain.electionCheckRounds : c;
   });
-  const checkIn = $derived(checkRound ? slotMs(roundFirstSlot(checkRound)) - live.now : 0);
-  /** who the next check should seat: the best-ranked waiting validator, if it out-ranks a seated one */
-  const nextIn = $derived.by(() => {
-    const worst = Math.max(0, ...active.map((d) => d.voteRank ?? 0));
-    return standby.filter((d) => d.voteRank && d.pending?.role !== "entering" && d.voteRank < worst).sort((a, b) => a.voteRank! - b.voteRank!)[0];
+  /**
+   * The seating queue: waiting validators that out-rank a seated one, best first, each paired with
+   * the seated one it would replace (the k-th best waiting against the k-th worst seated). One seat
+   * changes per election check, so the k-th in line is due at the k-th check from now (a swap a check
+   * already recorded comes first, at a round start shortly after: two rounds on the testnet so far).
+   */
+  const SWAP_APPLY_ROUNDS = 2;
+  const queue = $derived.by(() => {
+    const r = live.round?.number ?? 0;
+    if (!r || !checkRound) return new Map<string, { first: boolean; ms: number; round: number; recorded: boolean }>();
+    const seated = active.filter((d) => d.voteRank && d.pending?.role !== "leaving").map((d) => d.voteRank!).sort((a, b) => b - a);
+    const waiting = standby.filter((d) => d.voteRank && !d.isResigned && d.pending?.role !== "entering").sort((a, b) => a.voteRank! - b.voteRank!);
+    const out = new Map<string, { first: boolean; ms: number; round: number; recorded: boolean }>();
+    const at = (round: number) => slotMs(roundFirstSlot(round));
+    let k = 0;
+    for (const d of standby.filter((d) => d.pending?.role === "entering")) {
+      const lastCheck = Math.floor(r / chain.electionCheckRounds) * chain.electionCheckRounds;
+      const apply = Math.max(r + 1, lastCheck + SWAP_APPLY_ROUNDS);
+      out.set(d.address, { first: k === 0, ms: at(apply), round: apply, recorded: true });
+      k++;
+    }
+    waiting.forEach((d, i) => {
+      if (i < seated.length && d.voteRank! < seated[i]) {
+        const round = checkRound + i * chain.electionCheckRounds;
+        out.set(d.address, { first: k === 0, ms: at(round), round, recorded: false });
+        k++;
+      }
+    });
+    return out;
   });
   const swapTitle = (d: Delegate) =>
     d.pending
@@ -235,10 +259,17 @@
                   </span>
                 </td>
                 <td class="c-round">
-                  {#if !st && d.pending?.role === "entering"}
-                    <span class="pill rp accent" title={swapTitle(d)}>Entering</span>
-                  {:else if !st && d === nextIn}
-                    <span class="pill rp accent" title="Ranks {d.voteRank} by votes: expected to take a seat at the election check of round {formatInt(checkRound)}">{countdown(checkIn)}</span>
+                  {#if !st && queue.has(d.address)}
+                    {@const q = queue.get(d.address)!}
+                    <span
+                      class="pill rp"
+                      class:green={q.first}
+                      class:accent={!q.first}
+                      title={q.recorded
+                        ? `${swapTitle(d)} (expected at round ${formatInt(q.round)})`
+                        : `Ranks ${d.voteRank} by votes: in line for a seat, expected at the election check of round ${formatInt(q.round)} (one seat changes per check)`}
+                      >{countdown(q.ms - live.now)}</span
+                    >
                   {:else if !st}
                     <span class="faint">–</span>
                   {:else if st.kind === "forged"}
