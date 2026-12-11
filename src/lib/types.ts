@@ -76,7 +76,12 @@ export interface Delegate {
   publicKey: string;
   /** vote weight in base units, at the latest round snapshot */
   votes: string;
+  /** seat in the current round (1-53), 0 when not seated: seats change one per election check, not with every vote */
   rank: number;
+  /** place by vote weight among all validators (the ranking the election checks use) */
+  voteRank?: number;
+  /** a seat swap recorded by an election check and not applied yet */
+  pending?: { role: "entering" | "leaving"; height: number };
   isResigned: boolean;
   status: string;
   blocks: { produced: number; last?: { id: string; height: number; timestamp: Timestamp } };

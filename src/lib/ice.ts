@@ -159,7 +159,10 @@ export function mapSnapshotValidator(v: any): Delegate {
     address: String(v.address ?? ""),
     publicKey: String(v.address ?? ""),
     votes: String(v.vote_weight ?? "0"),
-    rank: v.status === "active" ? Number(v.rank ?? 0) : 0,
+    // the snapshot's rank and `seated` are by vote weight; the real seats come from the round
+    // (delegates.svelte.ts applySeats), these only stand in until it is known
+    rank: v.status === "active" && v.seated ? Number(v.rank ?? 0) : 0,
+    voteRank: v.status === "active" && v.rank ? Number(v.rank) : undefined,
     isResigned: v.status !== undefined && v.status !== "active",
     status: String(v.status ?? ""),
     blocks: { produced: forged },

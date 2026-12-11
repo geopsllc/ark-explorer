@@ -1,7 +1,7 @@
 <script lang="ts">
   import Sym from "../components/Sym.svelte";
   import { SYMBOL } from "../lib/site";
-  import { chain } from "../lib/chain";
+  import { chain, nextCheckRound, roundFirstSlot, slotMs } from "../lib/chain";
   import { currentSlot, live, slotStartMs as turnStartMs } from "../lib/live.svelte";
   import { dir, forgingHealth, missed, missedCount } from "../lib/delegates.svelte";
   import { ago, agoShort, arkCompact, countdown, formatInt } from "../lib/format";
@@ -96,6 +96,27 @@
     if (r) shownRound = r;
   });
 
+  // ----- seat swaps: one per election check, whatever the votes say -----
+  /** validators out of place by votes: waiting with a seat-worthy vote rank, or seated and out-ranked */
+  const outOfPlace = $derived(dir.list.filter((d) => !d.isResigned && d.voteRank && (d.seated ? d.voteRank > n : d.voteRank <= n)));
+  const pendingSwaps = $derived(dir.list.filter((d) => d.pending));
+  /** the next round that opens with an election check (the current one's check has run once its first block is in) */
+  const checkRound = $derived.by(() => {
+    const r = live.round?.number ?? 0;
+    if (!r) return 0;
+    const c = nextCheckRound(r);
+    return c === r && (live.round?.count ?? 0) > 0 ? c + chain.electionCheckRounds : c;
+  });
+  const checkSpan = $derived.by(() => {
+    const m = Math.round((chain.electionCheckRounds * n * chain.blocktime) / 60);
+    return m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}` : `${m} min`;
+  });
+  const checkIn = $derived(checkRound ? slotMs(roundFirstSlot(checkRound)) - live.now : 0);
+  const swapTitle = (d: Delegate) =>
+    d.pending
+      ? `${d.pending.role === "entering" ? "Takes a seat" : "Gives up its seat"}: the election check at block #${formatInt(d.pending.height)} recorded this swap; it applies at a round start`
+      : "";
+
   /** share of the votes on the seated validators */
   const pct = (d: Delegate) => (totalActiveVotes > 0n ? `${(Number((BigInt(d.votes) * 1_000_000n) / totalActiveVotes) / 10_000).toFixed(2)}%` : "");
 </script>
@@ -171,6 +192,17 @@
         <h2>Round {live.round ? formatInt(live.round.number) : ""}</h2>
       {/if}
     </div>
+    {#if mode === "rank" && tab !== "resigned" && dir.loaded && (outOfPlace.length || pendingSwaps.length)}
+      <div class="swaps">
+        Seats change {chain.seatsPerChange === 1 ? "one" : chain.seatsPerChange} at a time, not with the votes: every {chain.electionCheckRounds} rounds
+        (~{checkSpan}) an election check swaps the best-ranked waiting validator for the lowest-ranked seated one.
+        {#if pendingSwaps.length}
+          Recorded swap: {#each pendingSwaps.filter((d) => d.pending?.role === "entering") as d, i}{i ? ", " : ""}<b>{d.username}</b>{/each} in{#if pendingSwaps.some((d) => d.pending?.role === "leaving")}, {#each pendingSwaps.filter((d) => d.pending?.role === "leaving") as d, i}{i ? ", " : ""}<b>{d.username}</b>{/each} out{/if}.
+        {/if}
+        {#if checkRound}Next check: round {formatInt(checkRound)}, in {countdown(checkIn)}.{/if}
+        {#if outOfPlace.filter((d) => !d.seated).length > 1}<span class="faint">{outOfPlace.filter((d) => !d.seated).length} validators are waiting for a seat.</span>{/if}
+      </div>
+    {/if}
     {#if !dir.loaded}
       <div class="notice" style="border:0">Loading validators…</div>
     {:else}
@@ -178,10 +210,11 @@
         <table class="dense" class:rank={mode === "rank"}>
           <thead>
             <tr>
-              <th class="right" title={mode === "order" ? "Position in this round" : "Rank"}>#</th>
+              <th class="right" title={mode === "order" ? "Position in this round" : "Seat in this round (seats change one per election check)"}>#</th>
+              <th class="right c-vr" title="Rank by votes (at the round's start)">Rank</th>
               <th>Validator</th>
               <th class="c-round">Round</th>
-              {#if mode === "order"}<th class="right c-rank">Rank</th>{/if}
+              {#if mode === "order"}<th class="right c-rank" title="Seat in this round">Seat</th>{/if}
               <th class="right c-votes" title="Votes ({SYMBOL})">Votes</th>
               <th class="right c-pct" title="Share of the votes on the {n} seated validators">%</th>
               <th class="right c-voters" title="Wallets voting for the validator">Voters</th>
@@ -194,16 +227,24 @@
             {#each visible as { pos, d, key, st: slotSt } (key)}
               {@const st = slotSt ?? roundStatusOf(d.publicKey)}
               {@const h = st ? health(d) : null}
+              {@const off = !d.isResigned && !!d.voteRank && (d.seated ? d.voteRank > n : d.voteRank <= n)}
               <tr
                 class:current={st?.kind === "forging"}
                 class:flash={st?.kind === "forged" && st.height === live.head?.height}
                 class:dim={mode === "order" && st?.kind === "forged"}
               >
                 <td class="num faint right">{pos || "–"}</td>
+                <td
+                  class="num right c-vr"
+                  class:muted={!off}
+                  class:warn={off}
+                  title={off ? (d.seated ? `Out-ranked: ${d.voteRank} by votes, still seated until an election check swaps it out` : `Ranks ${d.voteRank} by votes: waits for an election check to take a seat`) : "Rank by votes"}
+                >{d.voteRank ?? "–"}</td>
                 <td>
                   <span class="name">
                     {#if h}<span class="hdot {h}" title={h === "forging" ? "Forging" : h === "missed" ? "Missed its last slot" : h === "unknown" ? "Checking recent blocks…" : "Dead: missed its last slots in a row (two rounds or more without a block)"}></span>{/if}
                     <a class="trunc" href="#/wallet/{d.address}" title={d.username}>{d.username}</a>
+                    {#if d.pending}<span class="pill swap" class:accent={d.pending.role === "entering"} class:warn={d.pending.role === "leaving"} title={swapTitle(d)}>{d.pending.role === "entering" ? "entering" : "leaving"}</span>{/if}
                   </span>
                 </td>
                 <td class="c-round">
@@ -234,7 +275,7 @@
                 </td>
               </tr>
             {:else}
-              <tr><td colspan="10" class="muted">{mode === "order" ? "Loading the round…" : "No validators match."}</td></tr>
+              <tr><td colspan="11" class="muted">{mode === "order" ? "Loading the round…" : "No validators match."}</td></tr>
             {/each}
           </tbody>
         </table>
@@ -324,6 +365,24 @@
       column-gap: 6px;
     }
   }
+  .swaps {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .swaps b {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .pill.swap {
+    font-size: 11px;
+    padding: 1px 7px;
+    flex: none;
+  }
+  td.warn {
+    color: var(--warn);
+  }
   .name {
     display: inline-flex;
     align-items: center;
@@ -332,6 +391,11 @@
   /* columns drop out least-important first; breakpoints from the measured natural widths */
   @media (max-width: 950px) {
     .c-rank {
+      display: none;
+    }
+  }
+  @media (max-width: 420px) {
+    .c-vr {
       display: none;
     }
   }

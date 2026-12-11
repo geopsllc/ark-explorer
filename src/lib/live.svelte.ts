@@ -343,13 +343,13 @@ async function catchUp(to?: number) {
 const configKey = `${STORE}:config`;
 let configCheckedAt = 0;
 async function config() {
-  const c = load<{ at: number; tiers: string[]; next: number; bt: number; n: number; epoch: number }>(configKey);
-  if (c && Date.now() - c.at < 24 * 3600_000 && (!c.next || (live.tip?.height ?? 0) < c.next)) {
-    Object.assign(chain, { rewardTiers: c.tiers, nextMilestone: c.next, blocktime: c.bt, activeDelegates: c.n, epochMs: c.epoch });
+  const c = load<{ at: number; tiers: string[]; next: number; bt: number; n: number; epoch: number; ecr?: number; spc?: number }>(configKey);
+  if (c?.ecr && Date.now() - c.at < 24 * 3600_000 && (!c.next || (live.tip?.height ?? 0) < c.next)) {
+    Object.assign(chain, { rewardTiers: c.tiers, nextMilestone: c.next, blocktime: c.bt, activeDelegates: c.n, epochMs: c.epoch, electionCheckRounds: c.ecr, seatsPerChange: c.spc ?? 1 });
     return;
   }
   await loadConfiguration("background");
-  save(configKey, { at: Date.now(), tiers: chain.rewardTiers, next: chain.nextMilestone, bt: chain.blocktime, n: chain.activeDelegates, epoch: chain.epochMs });
+  save(configKey, { at: Date.now(), tiers: chain.rewardTiers, next: chain.nextMilestone, bt: chain.blocktime, n: chain.activeDelegates, epoch: chain.epochMs, ecr: chain.electionCheckRounds, spc: chain.seatsPerChange });
 }
 
 async function supply() {

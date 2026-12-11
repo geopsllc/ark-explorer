@@ -42,9 +42,9 @@
       ...dir.list.map((d) => ({
         name: d.username,
         address: d.address,
-        meta: d.isResigned ? "resigned" : `#${d.rank} · ${status(d)}`,
+        meta: d.isResigned ? "resigned" : status(d) === "active" ? `seat ${d.rank} · active` : `rank ${d.voteRank ?? "–"} · standby`,
         cls: status(d),
-        order: (d.isResigned ? 1e9 : 0) + (d.rank || 1e8),
+        order: (d.isResigned ? 1e9 : 0) + (d.rank || 1000 + (d.voteRank ?? 1e7)),
       })),
       ...known.list.map((k) => ({ name: k.name, address: k.address, meta: knownLabel(k), cls: "known", order: 5e8 })),
     ];

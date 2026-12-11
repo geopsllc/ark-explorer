@@ -140,8 +140,9 @@
       <div>
         {#if del.status !== "active"}<span class="pill red">{del.status === "resigned_temporary" ? "Resigned validator (temporarily)" : "Resigned validator"}</span>
         {:else if isActive}
-          <span class="pill green">Active validator · rank {delegate?.rank}</span>
-        {:else}<span class="pill">Standby validator · rank {delegate?.rank || "–"}</span>{/if}
+          <span class="pill green" title="Seat in this round, and rank by votes">Active validator · seat {delegate?.rank}{#if delegate?.voteRank && delegate.voteRank !== delegate.rank} · rank {delegate.voteRank}{/if}</span>
+        {:else}<span class="pill" title="Rank by votes; seats change one per election check">Standby validator · rank {delegate?.voteRank || "–"}</span>{/if}
+        {#if delegate?.pending}<span class="pill" class:accent={delegate.pending.role === "entering"} class:warn={delegate.pending.role === "leaving"} title="Recorded by the election check at block #{delegate.pending.height}; applies at a round start">{delegate.pending.role === "entering" ? "Entering a seat" : "Leaving its seat"}</span>{/if}
       </div>
     {:else if kw}
       <div><span class="pill accent" title="Every block's reward pays a share to the protocol's donation addresses">{knownLabel(kw)}</span></div>

@@ -26,7 +26,14 @@ export const chain = {
   rewardTiers: ["0", "0", "0", "0", "0"] as string[],
   /** height from which the next milestone applies (rewards start), 0 when none is announced */
   nextMilestone: 32437,
+  /** an election check runs at the start of every round that is a multiple of this (/finality/configuration) */
+  electionCheckRounds: 24,
+  /** seats one election check swaps */
+  seatsPerChange: 1,
 };
+
+/** The first round at or after `round` that opens with an election check. */
+export const nextCheckRound = (round: number) => Math.ceil(round / chain.electionCheckRounds) * chain.electionCheckRounds;
 
 export const slotMs = (slot: number) => chain.epochMs + slot * chain.blocktime * 1000;
 /** Slot of a time (ms); fractional when `exact` (to place "now" inside a slot). */
@@ -85,6 +92,8 @@ export interface Seat {
   address: string;
   /** vote weight at the round's start (base units) */
   votes: string;
+  /** place by vote weight at the round's start (ranking_rank) */
+  voteRank?: number;
 }
 
 /** A round: its seated validators by rank, and the forging order (addresses by slot index). */
@@ -115,7 +124,7 @@ export function orderFromSeats(round: number, seats: Seat[], confirmed: boolean,
 export async function currentRound(priority: Priority = "live"): Promise<RoundOrder> {
   const r = await relay("/round/validators", {}, priority);
   const seats: Seat[] = ((r.validators ?? []) as any[])
-    .map((v) => ({ rank: Number(v.rank), name: String(v.name), address: String(v.address), votes: String(v.vote_weight ?? "0"), pos: Number(v.forging_position) }))
+    .map((v) => ({ rank: Number(v.rank), name: String(v.name), address: String(v.address), votes: String(v.vote_weight ?? "0"), voteRank: Number(v.ranking_rank) || undefined, pos: Number(v.forging_position) }))
     .sort((a, b) => a.rank - b.rank);
   const round = Number(r.round);
   const ro = orderFromSeats(round, seats, true, Number(r.first_height ?? 0));
@@ -138,7 +147,12 @@ export function rememberRound(r: RoundOrder) {
 
 /** Read the reward tiers and the next milestone from /network/configuration (once per visit). */
 export async function loadConfiguration(priority: Priority = "background") {
-  const c = await relay("/network/configuration", {}, priority);
+  const [c, f] = await Promise.all([
+    relay("/network/configuration", {}, priority),
+    relay("/finality/configuration", {}, priority).catch(() => ({})),
+  ]);
+  if (f.election_check_rounds) chain.electionCheckRounds = Number(f.election_check_rounds);
+  if (f.seats_per_change) chain.seatsPerChange = Number(f.seats_per_change);
   const m = c.milestone ?? {};
   if (Array.isArray(m["reward.tiers"]) && m["reward.tiers"].length === 5) chain.rewardTiers = m["reward.tiers"].map(String);
   if (m.blockTime) chain.blocktime = Number(m.blockTime);
