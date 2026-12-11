@@ -1,7 +1,7 @@
 <script lang="ts">
   import Sym from "../components/Sym.svelte";
   import { SYMBOL } from "../lib/site";
-  import { chain } from "../lib/chain";
+  import { chain, nextCheckRound, roundFirstSlot, slotMs } from "../lib/chain";
   import { currentSlot, live, slotStartMs as turnStartMs } from "../lib/live.svelte";
   import { dir, forgingHealth, missed, missedCount } from "../lib/delegates.svelte";
   import { ago, agoShort, arkCompact, countdown, formatInt } from "../lib/format";
@@ -97,6 +97,19 @@
   });
 
   // ----- seat swaps: one per election check, whatever the votes say -----
+  /** the next round that opens with an election check (the current one's has run once its first block is in) */
+  const checkRound = $derived.by(() => {
+    const r = live.round?.number ?? 0;
+    if (!r) return 0;
+    const c = nextCheckRound(r);
+    return c === r && (live.round?.count ?? 0) > 0 ? c + chain.electionCheckRounds : c;
+  });
+  const checkIn = $derived(checkRound ? slotMs(roundFirstSlot(checkRound)) - live.now : 0);
+  /** who the next check should seat: the best-ranked waiting validator, if it out-ranks a seated one */
+  const nextIn = $derived.by(() => {
+    const worst = Math.max(0, ...active.map((d) => d.voteRank ?? 0));
+    return standby.filter((d) => d.voteRank && d.pending?.role !== "entering" && d.voteRank < worst).sort((a, b) => a.voteRank! - b.voteRank!)[0];
+  });
   const swapTitle = (d: Delegate) =>
     d.pending
       ? `${d.pending.role === "entering" ? "Takes a seat" : "Gives up its seat"}: the election check at block #${formatInt(d.pending.height)} recorded this swap; it applies at a round start`
@@ -219,11 +232,14 @@
                   <span class="name">
                     {#if h}<span class="hdot {h}" title={h === "forging" ? "Forging" : h === "missed" ? "Missed its last slot" : h === "unknown" ? "Checking recent blocks…" : "Dead: missed its last slots in a row (two rounds or more without a block)"}></span>{/if}
                     <a class="trunc" href="#/wallet/{d.address}" title={d.username}>{d.username}</a>
-                    {#if d.pending}<span class="pill swap" class:accent={d.pending.role === "entering"} class:warn={d.pending.role === "leaving"} title={swapTitle(d)}>{d.pending.role === "entering" ? "entering" : "leaving"}</span>{/if}
                   </span>
                 </td>
                 <td class="c-round">
-                  {#if !st}
+                  {#if !st && d.pending?.role === "entering"}
+                    <span class="pill rp accent" title={swapTitle(d)}>Entering</span>
+                  {:else if !st && d === nextIn}
+                    <span class="pill rp accent" title="Ranks {d.voteRank} by votes: expected to take a seat at the election check of round {formatInt(checkRound)}">{countdown(checkIn)}</span>
+                  {:else if !st}
                     <span class="faint">–</span>
                   {:else if st.kind === "forged"}
                     <a class="pill rp green" href="#/block/{st.height}" title={`Forged block #${formatInt(st.height)}`}>{formatInt(st.height)}</a>
@@ -348,11 +364,6 @@
     padding-right: 6px;
     text-align: center;
     white-space: nowrap;
-  }
-  .pill.swap {
-    font-size: 11px;
-    padding: 1px 7px;
-    flex: none;
   }
   td.warn {
     color: var(--warn);
