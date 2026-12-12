@@ -30,10 +30,37 @@ export const chain = {
   electionCheckRounds: 24,
   /** seats one election check swaps */
   seatsPerChange: 1,
+  /** the latest round seen opening with an election check (/finality/election), 0 until one is */
+  lastCheckRound: 0,
 };
 
-/** The first round at or after `round` that opens with an election check. */
-export const nextCheckRound = (round: number) => Math.ceil(round / chain.electionCheckRounds) * chain.electionCheckRounds;
+/**
+ * The first round at or after `round` that opens with an election check: every
+ * `electionCheckRounds` rounds, counted from round 0, or from the latest check seen when that one
+ * is off that count (the interval changed: rules from a milestone may count from there).
+ */
+export function nextCheckRound(round: number): number {
+  const n = chain.electionCheckRounds;
+  const a = chain.lastCheckRound;
+  if (a && a % n !== 0) return a >= round ? a : a + Math.ceil((round - a) / n) * n;
+  return Math.ceil(round / n) * n;
+}
+/** The latest round at or before `round` that opened (or opens) with an election check. */
+export const lastCheckRoundOf = (round: number) => {
+  const c = nextCheckRound(round);
+  return c === round ? c : c - chain.electionCheckRounds;
+};
+
+/**
+ * The election rules and the latest check, read at every round start (two small relay reads), so a
+ * change of the interval (e.g. from 24 rounds to 3) shows from the next round on.
+ */
+export async function refreshElection() {
+  const [f, e] = await Promise.all([relay("/finality/configuration", {}, "background"), relay("/finality/election", {}, "background")]);
+  if (f.election_check_rounds) chain.electionCheckRounds = Number(f.election_check_rounds);
+  if (f.seats_per_change) chain.seatsPerChange = Number(f.seats_per_change);
+  if (e.checked && e.round) chain.lastCheckRound = Math.max(chain.lastCheckRound, Number(e.round));
+}
 
 export const slotMs = (slot: number) => chain.epochMs + slot * chain.blocktime * 1000;
 /** Slot of a time (ms); fractional when `exact` (to place "now" inside a slot). */

@@ -27,7 +27,7 @@
  */
 import { indexer, relay } from "./api";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
-import { cachedRound, chain, roundFirstSlot, roundOfSlot, slotOf, type RoundOrder } from "./chain";
+import { cachedRound, chain, nextCheckRound, refreshElection, roundFirstSlot, roundOfSlot, slotOf, type RoundOrder } from "./chain";
 import { healthFromStreak, slotStatus } from "./roundview";
 import { firstLoad, live, nowMs, onNewBlocks } from "./live.svelte";
 import { load, save } from "./storage";
@@ -222,6 +222,7 @@ function applySeats(force = false) {
   if (!r?.confirmed || !dir.loaded || (!force && r.round === seatsOfRound)) return;
   const newRound = r.round !== seatsOfRound;
   seatsOfRound = r.round;
+  if (newRound) void refreshElection().then(() => dir.version++).catch(() => {});
   const seat = new Map(r.seats.map((s) => [s.address.toLowerCase(), s]));
   let changed = false;
   for (const d of dir.list) {
@@ -264,7 +265,7 @@ async function checkPending(r: RoundOrder) {
   const ask = dir.list.filter(
     (d) => d.pending || (!d.isResigned && d.voteRank && (d.seated ? d.voteRank > n : d.voteRank <= n)),
   );
-  const key = [r.seats.map((s) => s.address).join(), Math.floor(r.round / chain.electionCheckRounds), ask.map((d) => d.address).join()].join("|");
+  const key = [r.seats.map((s) => s.address).join(), nextCheckRound(r.round), ask.map((d) => d.address).join()].join("|");
   if (key === pendingKey) return;
   pendingKey = key;
   let changed = false;

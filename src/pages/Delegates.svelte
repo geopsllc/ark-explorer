@@ -1,7 +1,7 @@
 <script lang="ts">
   import Sym from "../components/Sym.svelte";
   import { SYMBOL } from "../lib/site";
-  import { chain, nextCheckRound, roundFirstSlot, slotMs } from "../lib/chain";
+  import { chain, lastCheckRoundOf, nextCheckRound, roundFirstSlot, slotMs } from "../lib/chain";
   import { currentSlot, live, slotStartMs as turnStartMs } from "../lib/live.svelte";
   import { dir, forgingHealth, missed, missedCount } from "../lib/delegates.svelte";
   import { ago, agoShort, arkCompact, countdown, formatInt } from "../lib/format";
@@ -99,6 +99,7 @@
   // ----- seat swaps: one per election check, whatever the votes say -----
   /** the next round that opens with an election check (the current one's has run once its first block is in) */
   const checkRound = $derived.by(() => {
+    void dir.version; // the election rules are re-read every round (chain is not reactive)
     const r = live.round?.number ?? 0;
     if (!r) return 0;
     const c = nextCheckRound(r);
@@ -120,7 +121,7 @@
     const at = (round: number) => slotMs(roundFirstSlot(round));
     let k = 0;
     for (const d of standby.filter((d) => d.pending?.role === "entering")) {
-      const lastCheck = Math.floor(r / chain.electionCheckRounds) * chain.electionCheckRounds;
+      const lastCheck = lastCheckRoundOf(r);
       const apply = Math.max(r + 1, lastCheck + SWAP_APPLY_ROUNDS);
       out.set(d.address, { first: k === 0, ms: at(apply), round: apply, recorded: true });
       k++;
