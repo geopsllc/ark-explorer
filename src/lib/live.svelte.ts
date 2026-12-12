@@ -22,7 +22,7 @@
  * Every visible tab holds its own stream (the indexer allows 8 per client); a hidden tab closes it
  * after a minute and catches up when it is shown again.
  */
-import { ApiError, indexer, RateLimitError, relay } from "./api";
+import { ApiError, indexer, indexerOnce, RateLimitError, relay } from "./api";
 import { INDEXER_API, STORE } from "./site";
 import {
   cachedRound,
@@ -417,47 +417,73 @@ function resume() {
 }
 
 /**
- * Stream watchdog. A stream can fall silent while the browser still holds it open (no error, so no
- * reconnect): blocks stop, slots turn "missed" and the chain looks stalled. So when a slot has
- * passed its grace without its block, the indexer is asked directly (one read); if it has newer
- * blocks, the stream was silent: it is reopened and the hole read. A real miss costs that one read;
- * a real stall is checked every 8 s at first, then every 30 s.
+ * Stream watchdog and fallback.
+ * - Stream up: it can still fall silent while the browser holds it open (no error, so no
+ *   reconnect). When a slot has passed its grace without its block, the indexer is asked directly
+ *   (one read); newer blocks there mean the stream is silent: they are applied and the stream reopened.
+ * - Stream down (refused, e.g. 503 "unavailable", or reconnecting): blocks are read every slot
+ *   instead, from 1.5 s after its start (they reach the indexer 1-3.5 s after it) every 1.5 s until
+ *   the block is in, so the round view stays live until the stream is back.
+ * A real miss or stall is read less often the longer it lasts.
  */
 let probing = false;
 let lastProbe = 0;
 let emptyProbes = 0;
-async function probe() {
+/** the stream delivered its "open" and has had no error since */
+let streamOpen = false;
+let streamFailures = 0;
+const streamUp = () => !!es && es.readyState === EventSource.OPEN && streamOpen;
+
+/**
+ * Ask the indexer for the block after the tip: one light read (/block by height, not a heavy
+ * search), answered at once with "indexer_behind" while it does not exist yet; never retried.
+ */
+async function probe(up: boolean) {
   if (!live.tip) return;
   probing = true;
   lastProbe = Date.now();
   const tip = live.tip.height;
   try {
-    const blocks = await blocksBetween(tip + 1, undefined, "interactive");
-    if (!blocks.length) {
-      emptyProbes++;
+    let r: any;
+    try {
+      r = await indexerOnce("/block", { block_identifier: { index: tip + 1 } }, "interactive");
+    } catch (e: any) {
+      if (e?.code === "indexer_behind" || e?.status === 404 || e?.status === 503) emptyProbes++;
       return;
     }
+    if (!r?.block) return;
     emptyProbes = 0;
-    if (live.tip && live.tip.height === tip) {
-      console.warn(`The block stream fell silent (${blocks.length} newer block(s) on the indexer); reconnecting`);
+    lastProbe = 0; // one block per read: ask for the next one straight away
+    if (up && live.tip && live.tip.height === tip) {
+      console.warn("The block stream fell silent (the indexer has a newer block); reconnecting");
       closeStream();
       openStream();
-      resume();
     }
-  } catch {
-    // the indexer did not answer: try again on the next tick past the interval
+    const full = mapBlock(r.block);
+    void enqueue(async () => {
+      if (!live.tip || full.block.height !== live.tip.height + 1) return;
+      applyBlocks([full.block], full.txs);
+      if (!streamUp()) {
+        live.status = "live";
+        live.error = "";
+      }
+    });
   } finally {
     probing = false;
   }
 }
 function watchdog() {
   if (!live.tip || probing || live.catchingUp || document.hidden) return;
-  // the slot after the tip has ended and its grace has passed (the same moment it turns "missed")
-  if (slotOf(live.now - 3000) < live.tip.slot + 2) {
+  const up = streamUp();
+  // up: the slot after the tip has ended and its grace has passed (the moment it turns "missed");
+  // down: a slot after the tip started 1.5 s ago, so its block can be on the indexer
+  const due = up ? slotOf(live.now - 3000) >= live.tip.slot + 2 : slotOf(live.now - 1500) > live.tip.slot;
+  if (!due) {
     emptyProbes = 0;
     return;
   }
-  if (Date.now() - lastProbe >= (emptyProbes >= 3 ? 30_000 : 8_000)) void probe();
+  const gap = up ? (emptyProbes >= 3 ? 30_000 : 8_000) : emptyProbes < 10 ? 1_500 : emptyProbes < 20 ? 8_000 : 30_000;
+  if (Date.now() - lastProbe >= gap) void probe(up);
 }
 
 // ---------- the event stream ----------
@@ -465,13 +491,23 @@ let es: EventSource | null = null;
 /** dev only: streams told to ignore their events, to test the watchdog (window.__muteStream()) */
 const devMuted = new WeakSet<EventSource>();
 if (import.meta.env.DEV) (window as any).__muteStream = () => es && devMuted.add(es);
+/** dev only: hold the stream down for `ms` (as if the indexer refused it), to test the fallback */
+let devDownUntil = 0;
+if (import.meta.env.DEV)
+  (window as any).__streamDown = (ms: number) => {
+    devDownUntil = Date.now() + ms;
+    closeStream();
+  };
 let lastEventAt = 0;
 let hiddenSince = 0;
 
 function openStream() {
   if (es) return;
+  if (Date.now() < devDownUntil) return void setTimeout(openStream, devDownUntil - Date.now());
   es = new EventSource(`${INDEXER_API}/events`);
   es.addEventListener("open", () => {
+    streamOpen = true;
+    streamFailures = 0;
     live.status = "live";
     live.error = "";
     live.lastSuccess = Date.now();
@@ -497,14 +533,19 @@ function openStream() {
     void enqueue(() => catchUp());
   });
   es.addEventListener("error", () => {
-    live.status = "delayed";
-    live.error = "The block stream was interrupted; reconnecting…";
+    streamOpen = false;
+    // blocks still arrive (read every slot): only say "delayed" when they do not
+    if (!live.head || nowMs() - live.head.ms > 12_000) {
+      live.status = "delayed";
+      live.error = "The block stream is unavailable; reading blocks every slot until it is back";
+    }
   });
 }
 
 function closeStream() {
   es?.close();
   es = null;
+  streamOpen = false;
 }
 
 let running = false;
@@ -524,9 +565,14 @@ export async function startLive() {
     }
     watchdog();
     if (es && es.readyState === EventSource.CLOSED) {
-      live.status = "offline";
+      // refused (not a dropped connection, which the browser retries by itself): try again later,
+      // less often while it keeps failing; blocks are read every slot meanwhile (watchdog)
+      streamOpen = false;
       closeStream();
-      setTimeout(openStream, 5000);
+      streamFailures++;
+      setTimeout(() => {
+        if (!es) openStream();
+      }, Math.min(60_000, 5_000 * streamFailures));
     }
   }, 250);
 

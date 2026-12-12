@@ -228,5 +228,8 @@ export const relay = (path: string, body: object = {}, priority: Priority = "int
 /** POST to the indexer (history). */
 export const indexer = (path: string, body: object = {}, priority: Priority = "interactive", signal?: AbortSignal) =>
   call(indexerSvc, path, body, priority, signal);
+/** One try, no retries (for polling: "not there yet" is an answer, not a failure). */
+export const indexerOnce = (path: string, body: object = {}, priority: Priority = "interactive", signal?: AbortSignal) =>
+  once(indexerSvc, path, body, priority, signal);
 
 if (import.meta.env.DEV) (window as any).__apiStats = stats;
