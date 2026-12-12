@@ -305,7 +305,7 @@
     </div>
     <p class="foot faint">
       Estimates assume the validator keeps its current share, votes and forging rate, and that your vote is added to its current votes (checked live).
-      Shares are rounded down to a whole percent. Validators with fewer than 20 voters, paying by single transfers, or paying more often than
+      Shares are rounded down to a whole percent. Validators with fewer than 10 voters, paying by single transfers, or paying more often than
       every 6 hours are treated as private pools and left out, as are validators sharing less than 50% or paying less often than daily.
       The last payout and vote totals are checked live; everything else comes from the crawl every 6 hours.
     </p>

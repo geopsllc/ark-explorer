@@ -131,8 +131,8 @@ MIN_RUNS = 3
 MAX_RUNS = 21               # window cap: every interval gets its own block count
 LOOKBACK_DAYS = 30
 MIN_VOTER_BALANCE = SATOSHI  # voters below 1 ARK are ignored (ArkScan counts the same way)
-PRIVATE_MAX_VOTERS = 19     # <= this many voters (>= 1 ARK): a private pool (a closed group, or the
-                            # operator's own wallets), not a public one. Public pools have 20+.
+PRIVATE_MAX_VOTERS = 9      # <= this many voters (>= 1 ARK): a private pool (a closed group, or the
+                            # operator's own wallets), not a public one. Public pools have 10+.
 FREQUENT_H = 6              # public pools pay daily or a few times a day; more often is unusual
 IN_PROGRESS = 5 * 60        # a run whose last tx is younger than this may still be sending
 SHARE_TOLERANCE = 0.3       # % of noise allowed before rounding the share down to a whole percent

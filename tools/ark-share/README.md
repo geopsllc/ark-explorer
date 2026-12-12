@@ -29,7 +29,7 @@ The full method is described in the `analyzer.py` docstring. In short:
 | Payout wallet | Follows the main forwarding address, or a sender paying the top voters | Delegates paying from a separate wallet |
 | Delay | New voters (≥ 3 days, still voting): first payout ÷ accrual rate from later payouts | hash pays ~35 h behind forging; first payout ~52 h after voting |
 | Page | Lists sharing, irregular and gone-dark delegates with a share of 50% or more that pay at least daily; never private ones | A clean table of real public pools |
-| Status | sharing / private (fewer than 20 voters, transfers only, or pays more often than every 6 h) / stopped / irregular / not sharing | biz_classic: last payout 69 days ago |
+| Status | sharing / private (fewer than 10 voters, transfers only, or pays more often than every 6 h) / stopped / irregular / not sharing | biz_classic: last payout 69 days ago |
 
 **Share** is what a paid voter receives as a percentage of their proportional cut of everything
 forged, rounded down to a whole percent after allowing 0.3% of measurement noise
