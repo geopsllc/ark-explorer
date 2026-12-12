@@ -74,7 +74,7 @@ folder your webserver serves:
 
 ```bash
 mkdir -p /var/www/root-explorer
-curl -L https://github.com/geopsllc/ark-explorer/releases/download/root-v0.1.2/root-explorer.tar.gz \
+curl -L https://github.com/geopsllc/ark-explorer/releases/download/root-v0.1.3/root-explorer.tar.gz \
   | tar -xz -C /var/www/root-explorer
 ```
 
