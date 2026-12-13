@@ -134,7 +134,7 @@
   <div class="page-head">
     <div style="min-width:0">
       <h1>{del?.name || wallet?.name || kw?.name || "Wallet"}</h1>
-      <p class="mono break">{wallet?.address ?? id} {#if wallet}<Copy text={wallet.address} />{/if}</p>
+      <p class="mono break head-addr">{wallet?.address ?? id} {#if wallet}<Copy text={wallet.address} />{/if}</p>
     </div>
     {#if del}
       <div>
@@ -203,8 +203,6 @@
 
     <div class="card" style="margin-bottom:18px">
       <div class="kv">
-        <div class="k">Address</div>
-        <div class="mono break">{wallet.address}</div>
         {#if wallet.name}
           <div class="k">Name</div>
           <div>{wallet.name}</div>
@@ -276,3 +274,9 @@
     </div>
   {/if}
 </div>
+
+<style>
+  .head-addr {
+    color: var(--text);
+  }
+</style>
