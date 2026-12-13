@@ -160,6 +160,8 @@
         <div class="value">{arkCompact(wallet.balance)}<Sym /></div>
         <div class="sub"><Amount value={wallet.balance} /></div>
       </div>
+      <!-- validators can't vote on IceRoot: the tile is for ordinary wallets only -->
+      {#if !del}
       <div class="stat">
         <div class="label">Voting for</div>
         <div class="value">
@@ -167,6 +169,7 @@
         </div>
         {#if votes.length}<div class="sub">{votes.length > 0 ? `${(votes.reduce((s, v) => s + v.basisPoints, 0) / 100).toFixed(0)}% of its weight split` : ""}</div>{/if}
       </div>
+      {/if}
       {#if del}
         <div class="stat">
           <div class="label">Votes received</div>
