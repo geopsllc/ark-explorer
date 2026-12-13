@@ -150,7 +150,7 @@
   <div class="page-head">
     <div style="min-width:0">
       <h1>{del?.username || wallet?.attributes?.username || kw?.name || (cold ? "Legacy wallet" : "Wallet")}</h1>
-      <p class="mono break">{wallet?.address ?? id} {#if wallet}<Copy text={wallet.address} />{/if}</p>
+      <p class="mono break head-addr">{wallet?.address ?? id} {#if wallet}<Copy text={wallet.address} />{/if}</p>
     </div>
     {#if del}
       <div>
@@ -225,8 +225,6 @@
 
     <div class="card" style="margin-bottom:18px">
       <div class="kv">
-        <div class="k">Address</div>
-        <div class="mono break">{wallet.address}</div>
         {#if cold}
           <div class="k">Status</div>
           <div>
@@ -296,3 +294,9 @@
     </div>
   {/if}
 </div>
+
+<style>
+  .head-addr {
+    color: var(--text);
+  }
+</style>
