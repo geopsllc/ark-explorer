@@ -36,6 +36,8 @@ export interface Operation {
   symbol?: string;
   decimals?: number;
   assetId?: string;
+  /** the lock a time lock or hash lock operation opened */
+  lockId?: string;
 }
 
 export interface Transaction {
@@ -125,7 +127,8 @@ export interface Paged<T> {
 export interface LockRow {
   id: string;
   kind: string;
-  role: "sender" | "recipient";
+  /** seen from a wallet: did it send the lock or can it claim it */
+  role?: "sender" | "recipient";
   assetId: string;
   symbol: string;
   decimals: number;
@@ -133,9 +136,14 @@ export interface LockRow {
   sender: string;
   recipient: string;
   claimable: boolean;
+  /** open, claimed, refunded */
   state?: string;
   unlockSlot?: number;
   expiryHeight?: number;
+  hashLock?: string;
+  secret?: string;
   createdTx?: string;
   createdHeight?: number;
+  closedTx?: string;
+  closedHeight?: number;
 }

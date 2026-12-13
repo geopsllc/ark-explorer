@@ -15,14 +15,16 @@
   import { onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { route, setQuery } from "../lib/router.svelte";
-  import type { Transaction } from "../lib/types";
+  import type { LockRow, Transaction } from "../lib/types";
+  import LockTable from "../components/LockTable.svelte";
+  import { listLocks } from "../lib/locks";
 
   let { id }: { id: string } = $props();
 
-  type Tab = "holders" | "transactions";
+  type Tab = "holders" | "transactions" | "locks";
   const SIZE = 25;
   // ROOT moves in every transaction (block rewards too): its list is the Transactions page
-  const tab = $derived<Tab>(route.query.tab === "transactions" && !isRootAsset(id) ? "transactions" : "holders");
+  const tab = $derived<Tab>(route.query.tab === "transactions" && !isRootAsset(id) ? "transactions" : route.query.tab === "locks" ? "locks" : "holders");
   const page = $derived(Math.max(1, parseInt(route.query.page ?? "1", 10) || 1));
 
   // ----- the asset: from the registry; an asset newer than the cache reloads it once -----
@@ -51,16 +53,21 @@
   let totals = $state<Record<string, number>>({});
   const list = loader(async (signal) => {
     const x = a!;
+    if (tab === "locks") {
+      const r = await listLocks({ state: "open", asset_id: x.id }, (page - 1) * SIZE, SIZE, "interactive", signal);
+      totals.locks = r.total;
+      return { holders: [] as Holder[], txs: [] as Transaction[], locks: r.locks };
+    }
     if (tab === "holders") {
       const r = await indexer("/asset/holders", { asset_id: x.id, offset: (page - 1) * SIZE, limit: SIZE }, "interactive", signal);
       totals.holders = Number(r.total_count ?? 0);
-      return { holders: ((r.holders ?? []) as any[]).map((h) => ({ address: String(h.address), balance: String(h.balance) })) as Holder[], txs: [] as Transaction[] };
+      return { holders: ((r.holders ?? []) as any[]).map((h) => ({ address: String(h.address), balance: String(h.balance) })) as Holder[], txs: [] as Transaction[], locks: [] as LockRow[] };
     }
     const currency = { symbol: x.symbol, decimals: x.decimals, metadata: { asset_id: x.id } };
     const r = await indexer("/search/transactions", { currency, offset: (page - 1) * SIZE, limit: SIZE }, "interactive", signal);
     totals.transactions = Number(r.total_count ?? 0);
     const txs = ((r.transactions ?? []) as any[]).map((e) => mapTx(e.transaction, e.block_identifier?.hash, Number(e.block_identifier?.index)));
-    return { holders: [] as Holder[], txs: await attachTimes(txs, signal) };
+    return { holders: [] as Holder[], txs: await attachTimes(txs, signal), locks: [] as LockRow[] };
   });
   // the holder count shows on its tile whichever tab is open: one light request
   $effect(() => {
@@ -95,6 +102,7 @@
   const tabs = $derived([
     { key: "holders", label: "Holders" },
     ...(a && !isRootAsset(a.id) ? [{ key: "transactions", label: "Transactions" }] : []),
+    { key: "locks", label: "Open locks" },
   ]);
 </script>
 
@@ -197,6 +205,8 @@
             </tbody>
           </table>
         </div>
+      {:else if tab === "locks"}
+        <LockTable locks={list.state.data?.locks ?? []} empty="No open locks." />
       {:else}
         <TxTable txs={list.state.data?.txs ?? []} />
       {/if}

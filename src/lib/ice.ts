@@ -96,6 +96,7 @@ function mapOp(o: any): Operation {
     symbol: c?.symbol,
     decimals: c?.decimals,
     assetId: c?.metadata?.asset_id,
+    lockId: o.metadata?.lock_id,
   };
 }
 

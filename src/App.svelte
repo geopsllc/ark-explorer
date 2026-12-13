@@ -10,6 +10,7 @@
   import Wallets from "./pages/Wallets.svelte";
   import Assets from "./pages/Assets.svelte";
   import AssetPage from "./pages/Asset.svelte";
+  import LockPage from "./pages/Lock.svelte";
   import { PRIMARY_API, TITLE } from "./lib/site";
   import { live, startLive } from "./lib/live.svelte";
   import { startDirectory, startMissedScan } from "./lib/delegates.svelte";
@@ -36,7 +37,7 @@
   });
 
   // ArkScan-style names for detail pages (/transactions/<id>, /addresses/<address>) work too
-  const ALIAS: Record<string, string> = { transactions: "transaction", addresses: "wallet", address: "wallet", wallets: "wallet", blocks: "block", assets: "asset" };
+  const ALIAS: Record<string, string> = { transactions: "transaction", addresses: "wallet", address: "wallet", wallets: "wallet", blocks: "block", assets: "asset", locks: "lock" };
   const page = $derived(route.parts[1] && ALIAS[route.parts[0]] ? ALIAS[route.parts[0]] : (route.parts[0] ?? ""));
 </script>
 
@@ -63,6 +64,8 @@
       <Assets />
     {:else if page === "asset" && route.parts[1]}
       <AssetPage id={route.parts[1]} />
+    {:else if page === "lock" && route.parts[1]}
+      <LockPage id={route.parts[1]} />
     {:else}
       <div class="page"><div class="notice">Page not found. <a href="#/">Go to validators</a></div></div>
     {/if}

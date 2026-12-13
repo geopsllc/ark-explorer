@@ -2,6 +2,7 @@ import { indexer, notFound, relay } from "./api";
 import { delegateByName } from "./delegates.svelte";
 import { knownByName } from "./known.svelte";
 import { findAsset, loadAssets } from "./assets.svelte";
+import { getLock } from "./locks";
 
 /** IceRoot addresses: bech32m with the testnet prefix tice1 (63 characters). */
 export const ADDRESS = /^tice1[02-9ac-hj-np-z]{58}$/;
@@ -21,6 +22,9 @@ export async function search(input: string): Promise<string | null> {
     // a block's hash also finds its block-level transaction
     const hit = (t.transactions ?? [])[0];
     if (hit && hit.transaction?.metadata?.kind !== "block") return `#/transaction/${id}`;
+    // a time lock's or hash lock's id (asked before blocks: the indexer calls a missing block
+    // retriable, so that lookup is the slow one)
+    if (await getLock(id)) return `#/lock/${id}`;
     try {
       await indexer("/block", { block_identifier: { hash: id } });
       return `#/block/${id}`;

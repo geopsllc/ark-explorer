@@ -17,9 +17,18 @@
   import { slotMs } from "../lib/chain";
   import { countdown, formatDate, formatInt } from "../lib/format";
   import { live } from "../lib/live.svelte";
-  import type { Transaction } from "../lib/types";
+  import type { LockRow, Transaction } from "../lib/types";
+  import { claimableNow, getLock } from "../lib/locks";
 
   let { t }: { t: Transaction } = $props();
+
+  // the locks this transaction opened (each operation names its lock), with their state now
+  const lockIds = $derived(t.ops.filter((o) => o.lockId && (o.type === "TIME_LOCK_TRANSFER" || o.type === "HTLC_LOCK")).map((o) => o.lockId!));
+  let lockState = $state<Record<string, LockRow | null>>({});
+  $effect(() => {
+    const ids = lockIds.slice(0, 20);
+    for (const id of ids) if (!(id in lockState)) getLock(id).then((x) => (lockState[id] = x), () => {});
+  });
   const b = $derived(t.body ?? {});
   /** the asset the body names (a creation names none: its id comes from the operation) */
   const assetId = $derived<string>(
@@ -45,6 +54,11 @@
 {#snippet amountIn(value: string | bigint, id: string)}
   {#if isRootAsset(id)}<Amount value={value} decimals={18} />
   {:else}{@const x = info(id)}<span class="num">{unitsText(value, x?.decimals ?? 0)}</span> <span class="muted" title={id}>{x?.symbol ?? "units"}</span>{/if}
+{/snippet}
+
+{#snippet lockLink(id: string)}
+  {@const x = lockState[id]}
+  <a href="#/lock/{id}">lock</a>{#if x}:&nbsp;{#if x.state === "claimed"}claimed{:else if x.state === "refunded"}refunded{:else if claimableNow(x, live.now)}<span class="green">claimable now</span>{:else}open{/if}{/if}
 {/snippet}
 
 {#snippet assetRow(id: string)}
@@ -93,17 +107,17 @@
       {@const ms = slotMs(Number(e.unlock_slot))}
       {#if i}<div style="height:6px"></div>{/if}
       <div>{@render amountIn(e.amount, assetId)} for <Addr address={e.recipient} /></div>
-      <div class="faint small">unlocks {formatDate(ms / 1000)} (slot {formatInt(Number(e.unlock_slot))}){#if ms > live.now} · in {countdown(ms - live.now)}{:else} · claimable{/if}</div>
+      <div class="faint small">unlocks {formatDate(ms / 1000)} (slot {formatInt(Number(e.unlock_slot))}){#if ms > live.now}&nbsp;· in {countdown(ms - live.now)}{/if}{#if lockIds[i]}&nbsp;· {@render lockLink(lockIds[i])}{/if}</div>
     {/each}
   </div>
 {:else if t.typeName === "TIME_LOCK_CLAIM"}
   {@render assetRow(assetId)}
   <div class="k">Locks claimed</div>
-  <div class="mono break small">{#each b.lock_ids ?? [] as id, i}{#if i}<br />{/if}{id}{/each}</div>
+  <div class="mono break small">{#each b.lock_ids ?? [] as id, i}{#if i}<br />{/if}<a href="#/lock/{id}">{id}</a>{/each}</div>
 {:else if t.typeName === "HTLC_LOCK"}
   {@render assetRow(assetId)}
   <div class="k">Locked</div>
-  <div>{@render amountIn(b.amount ?? "0", assetId)} for <Addr address={b.recipient} /></div>
+  <div>{@render amountIn(b.amount ?? "0", assetId)} for <Addr address={b.recipient} />{#if lockIds[0]}<div class="faint small">{@render lockLink(lockIds[0])}</div>{/if}</div>
   <div class="k">Hash lock</div>
   <div class="mono break small">{b.hash_lock}</div>
   <div class="k">Expires</div>
@@ -111,7 +125,7 @@
 {:else if t.typeName === "HTLC_CLAIM" || t.typeName === "HTLC_REFUND"}
   {@render assetRow(assetId)}
   <div class="k">Lock</div>
-  <div class="mono break small">{b.lock_id}</div>
+  <div class="mono break small"><a href="#/lock/{b.lock_id}">{b.lock_id}</a></div>
   {#if b.secret}
     <div class="k">Secret</div>
     <div class="mono break small">{b.secret}</div>
