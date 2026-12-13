@@ -71,6 +71,10 @@ Method (per delegate)
    other voter then read 50.75% instead of 50%, while that voter read 36% and looked like the
    operator's own wallet (method 12). So transfers of 500+ ARK (network-wide, one scan) to or from
    a voter change the votes from then on, and such a voter is owed on its balance in each interval.
+   Smaller moves add up for a voter that other pools pay every day (AN9N...: 211 + 4 ARK a day,
+   goose read it at 72% instead of 80%): a voter still off the share after the first pass has its
+   own history read (every transfer, multipayment and fee in the last 14 days) and the pool is
+   measured again with it.
    Every vote transaction of a wallet counts, not just its latest: a 485k wallet joined kaos a day
    before the window ended and switched away after it (kaos read 94% instead of 70%), and a 413k
    cams voter switched twice in an hour, so neither of its latest votes named cams (71% instead of
@@ -252,6 +256,39 @@ def balance_moves(c: Client, now, days=MOVES_DAYS):
         moves[t["sender"]].append((ts, -(amt + int(t["fee"]))))
     _moves = moves
     return moves
+
+
+_wallet_moves = {}
+EXACT_MAX = 12              # off-rate voters whose own history is read per delegate (method 11)
+
+
+def wallet_moves(c: Client, address, now, days=MOVES_DAYS):
+    """Every balance change of one wallet, newest first -> [(ts, change)]: transfers and
+    multipayments in and out, and the fee of anything it sends. The network-wide scan only sees
+    BIG_MOVE+ transfers; a voter that other pools pay every day (AN9N...: 211 ARK a day from one,
+    4 from another) grows by more than 1% a week below it and read 72% on goose instead of 80%."""
+    if address in _wallet_moves:
+        return _wallet_moves[address]
+    out = []
+    for t in c.pages(f"/wallets/{address}/transactions?orderBy=timestamp:desc", max_pages=20):
+        ts = t["timestamp"]["unix"]
+        if ts < now - days * 86400:
+            break
+        d = 0
+        if t["sender"] == address:
+            d -= int(t["fee"])
+            if t["type"] == 0 and t.get("typeGroup", 1) == 1:
+                d -= int(t["amount"])
+            elif t["type"] == 6:
+                d -= sum(int(p["amount"]) for p in t["asset"]["payments"])
+        if t["type"] == 0 and t.get("recipient") == address:
+            d += int(t["amount"])
+        elif t["type"] == 6:
+            d += sum(int(p["amount"]) for p in t["asset"]["payments"] if p["recipientId"] == address)
+        if d:
+            out.append((ts, d))
+    _wallet_moves[address] = out
+    return out
 
 
 def fetch_first_payouts(c: Client, voter, payer, since, n=10):
@@ -957,7 +994,7 @@ def drop_partial(addr, brun, win):
     return win
 
 
-def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=None):
+def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=None, exact=None):
     run_txs, singles, transfers_only = split_payouts(txs, voters)
     picked = pick_window(group_runs(run_txs), now)
     if not picked:
@@ -975,6 +1012,8 @@ def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=
     pk, t0, t1 = delegate["publicKey"], brun["ts"] - shift, win[-1]["ts"] - shift
     votes = votes or {}
     big = balance_moves(c, now)
+    if exact:     # wallets whose every balance change is known (read for off-rate voters)
+        big = dict(big, **exact)
     # every wallet's spans of voting for this delegate (method 11). Former voters (left during or
     # after the window) were owed for their time; their balance then is today's, minus later moves.
     spans = {w: vote_spans(h, pk, w in voters) for w, h in votes.items()
@@ -1077,6 +1116,20 @@ def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=
         changes.append({"voter": w, "moved": round(net, 2), "ark": voters[w] / SATOSHI})
     res["vote_changes"] = changes
     res["votes_window"] = v_win / SATOSHI
+    # voters still off the share: their balance may have moved below BIG_MOVE (other pools paying
+    # them daily). Their own history is read and the pool measured again with it
+    if exact is None and res.get("off_rate"):
+        offs = [o["address"] for o in sorted(res["off_rate"], key=lambda o: -o["pct_votes"])][:EXACT_MAX]
+        ex = {}
+        for a in offs:
+            try:
+                ex[a] = wallet_moves(c, a, now)
+            except ApiError:
+                pass
+        if ex:
+            again = evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift, votes, exact=ex)
+            if again and (again.get("confidence") or 0) >= (res.get("confidence") or 0):
+                return again
     return res
 
 
