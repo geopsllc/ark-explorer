@@ -78,10 +78,10 @@
   <div>{#if b.metadata?.uri}<a href={b.metadata.uri} target="_blank" rel="noopener noreferrer" class="break">{b.metadata.uri}</a>{:else}<span class="faint">none</span>{/if}</div>
   {#if b.distribution?.length}
     <div class="k">Issued to</div>
-    <div>{#each b.distribution as d, i}{#if i}<br />{/if}<Addr address={d.recipient} /> · {@render amountIn(d.amount, assetId)}{/each}</div>
+    <div>{#each b.distribution as d, i}{#if i}<br />{/if}<Addr address={d.recipient} full /> · {@render amountIn(d.amount, assetId)}{/each}</div>
   {:else}
     <div class="k">Issued to</div>
-    <div><Addr address={t.sender} /> <span class="faint">(the creator)</span></div>
+    <div><Addr address={t.sender} full /> <span class="faint">(the creator)</span></div>
   {/if}
 {:else if t.typeName === "ASSET_METADATA_UPDATE"}
   {@render assetRow(assetId)}
@@ -106,7 +106,7 @@
     {#each b.entries ?? [] as e, i}
       {@const ms = slotMs(Number(e.unlock_slot))}
       {#if i}<div style="height:6px"></div>{/if}
-      <div>{@render amountIn(e.amount, assetId)} for <Addr address={e.recipient} /></div>
+      <div>{@render amountIn(e.amount, assetId)} for <Addr address={e.recipient} full /></div>
       <div class="faint small">unlocks {formatDate(ms / 1000)} (slot {formatInt(Number(e.unlock_slot))}){#if ms > live.now}&nbsp;· in {countdown(ms - live.now)}{/if}{#if lockIds[i]}&nbsp;· {@render lockLink(lockIds[i])}{/if}</div>
     {/each}
   </div>
@@ -117,7 +117,7 @@
 {:else if t.typeName === "HTLC_LOCK"}
   {@render assetRow(assetId)}
   <div class="k">Locked</div>
-  <div>{@render amountIn(b.amount ?? "0", assetId)} for <Addr address={b.recipient} />{#if lockIds[0]}<div class="faint small">{@render lockLink(lockIds[0])}</div>{/if}</div>
+  <div>{@render amountIn(b.amount ?? "0", assetId)} for <Addr address={b.recipient} full />{#if lockIds[0]}<div class="faint small">{@render lockLink(lockIds[0])}</div>{/if}</div>
   <div class="k">Hash lock</div>
   <div class="mono break small">{b.hash_lock}</div>
   <div class="k">Expires</div>
