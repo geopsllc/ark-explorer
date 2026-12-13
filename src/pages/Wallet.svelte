@@ -25,7 +25,7 @@
 
   let { id }: { id: string } = $props();
 
-  type Tab = "all" | "sent" | "received" | "voters";
+  type Tab = "all" | "sent" | "received" | "rewards" | "voters";
   const SIZE = 25;
   const tab = $derived((route.query.tab as Tab) || "all");
   const page = $derived(Math.max(1, parseInt(route.query.page ?? "1", 10) || 1));
@@ -96,6 +96,26 @@
     counts: boolean;
   }
   let totals = $state<Record<string, number>>({});
+  /** what has been read of each history search, kept until its total changes */
+  const histories = new Map<string, { total: number; entries: any[] }>();
+  /** the newest `need` rows of one search (fewer if it has fewer), newest first */
+  async function readStream(query: Record<string, unknown>, need: number, signal: AbortSignal) {
+    const key = JSON.stringify(query);
+    const first = await indexer("/search/transactions", { ...query, offset: 0, limit: Math.min(100, need) }, "interactive", signal);
+    const total = Number(first.total_count ?? 0);
+    let h = histories.get(key);
+    if (!h || h.total !== total) {
+      h = { total, entries: [...((first.transactions ?? []) as any[])] };
+      histories.set(key, h);
+    }
+    while (h.entries.length < Math.min(need, h.total)) {
+      const r = await indexer("/search/transactions", { ...query, offset: h.entries.length, limit: 100 }, "interactive", signal);
+      const more: any[] = r.transactions ?? [];
+      if (!more.length) break;
+      h.entries.push(...more);
+    }
+    return { total: h.total, entries: h.entries.slice(0, need) };
+  }
   const list = loader(async (signal) => {
     if (!address) return { txs: [] as Transaction[], voters: [] as Voter[] };
     if (tab === "voters") {
@@ -110,10 +130,33 @@
       }));
       return { txs: [] as Transaction[], voters };
     }
-    const who = tab === "sent" ? { sender: address } : tab === "received" ? { recipient: address } : { address };
-    const r = await indexer("/search/transactions", { ...who, offset: (page - 1) * SIZE, limit: SIZE }, "interactive", signal);
-    totals[tab] = Number(r.total_count ?? 0);
-    const txs = ((r.transactions ?? []) as any[]).map((e) => mapTx(e.transaction, e.block_identifier?.hash, Number(e.block_identifier?.index)));
+    if (tab !== "all") {
+      const who = tab === "sent" ? { sender: address } : tab === "received" ? { recipient: address } : { address, type: "REWARD" };
+      const r = await indexer("/search/transactions", { ...who, offset: (page - 1) * SIZE, limit: SIZE }, "interactive", signal);
+      totals[tab] = Number(r.total_count ?? 0);
+      const txs = ((r.transactions ?? []) as any[]).map((e) => mapTx(e.transaction, e.block_identifier?.hash, Number(e.block_identifier?.index)));
+      return { txs: await attachTimes(txs, signal), voters: [] as Voter[] };
+    }
+    // Block credits (a validator's reward) are not transactions anyone sent: "all" merges the
+    // sender and recipient searches, which never return them (a transfer to oneself is in both:
+    // kept once), so a validator's thousands of blocks don't bury its transactions.
+    const need = page * SIZE;
+    const streams = await Promise.all([readStream({ sender: address }, need, signal), readStream({ recipient: address }, need, signal)]);
+    const seen = new Set<string>();
+    const merged: any[] = [];
+    for (const e of streams.flatMap((st) => st.entries).sort((a, b) => Number(b.block_identifier?.index ?? 0) - Number(a.block_identifier?.index ?? 0))) {
+      const key = `${e.block_identifier?.index}|${e.transaction?.transaction_identifier?.hash}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(e);
+    }
+    // rows of one search past what the other has read could still sort above them: only rows
+    // newer than every unfinished search's last row are certain
+    const floor = Math.max(-1, ...streams.filter((st) => st.entries.length < st.total).map((st) => Number(st.entries[st.entries.length - 1]?.block_identifier?.index ?? -1)));
+    const slice = merged.filter((e) => Number(e.block_identifier?.index ?? 0) >= floor).slice((page - 1) * SIZE, need);
+    // exact once both are read; before that the sum, less the duplicates seen so far
+    totals.all = streams.reduce((n, st) => n + st.total, 0) - (streams.reduce((n, st) => n + st.entries.length, 0) - merged.length);
+    const txs = slice.map((e) => mapTx(e.transaction, e.block_identifier?.hash, Number(e.block_identifier?.index)));
     return { txs: await attachTimes(txs, signal), voters: [] as Voter[] };
   });
   $effect(() => {
@@ -147,7 +190,7 @@
     { key: "all", label: "Transactions" },
     { key: "sent", label: "Sent" },
     { key: "received", label: "Received" },
-    ...(del ? [{ key: "voters", label: "Voters" }] : []),
+    ...(del ? [{ key: "rewards", label: "Rewards" }, { key: "voters", label: "Voters" }] : []),
   ]);
 </script>
 
