@@ -169,6 +169,30 @@
     list.destroy();
   });
 
+  // the other tabs' counts, so they show before a tab is opened: one row of each search (the
+  // voter count comes with the validator directory)
+  async function loadCounts(a: string, validator: boolean) {
+    const count = (who: Record<string, unknown>) =>
+      indexer("/search/transactions", { ...who, offset: 0, limit: 1 }, "background").then((r) => Number(r.total_count ?? 0));
+    const [sent, received, forged] = await Promise.all([
+      count({ sender: a }),
+      count({ recipient: a }),
+      validator ? count({ address: a, type: "REWARD" }) : Promise.resolve(undefined),
+    ]);
+    if (a !== address) return;
+    totals.sent = sent;
+    totals.received = received;
+    if (forged !== undefined) totals.forged = forged;
+  }
+  const tabCount = (k: string): number | undefined => totals[k] ?? (k === "voters" ? delegate?.voters : undefined);
+  const countKey = $derived(wallet ? `${wallet.address}|${!!del}` : "");
+  $effect(() => {
+    if (!countKey) return;
+    const a = wallet!.address;
+    const v = !!del;
+    untrack(() => loadCounts(a, v).catch(() => {}));
+  });
+
   // live: refresh when a new block touches this wallet (its transactions, or a reward it earned)
   const off = onNewBlocks((blocks, txs) => {
     if (!address) return;
@@ -176,6 +200,7 @@
     if (earned || txs.some((t) => involves(t, address))) {
       w.run(true);
       if (page === 1 && tab !== "voters") list.run(true);
+      loadCounts(address, !!del).catch(() => {});
     }
   });
   onDestroy(off);
@@ -328,7 +353,7 @@
         <div class="seg">
           {#each tabs as t}
             <button class:on={tab === t.key} onclick={() => setQuery({ tab: t.key === "all" ? undefined : t.key, page: undefined })}>
-              {t.label}{#if totals[t.key] !== undefined}<span class="count faint hide-xs">{formatInt(totals[t.key])}</span>{/if}
+              {t.label}{#if tabCount(t.key) !== undefined}<span class="count faint hide-xs">{formatInt(tabCount(t.key)!)}</span>{/if}
             </button>
           {/each}
         </div>
