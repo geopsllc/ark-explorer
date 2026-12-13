@@ -3,7 +3,8 @@
   import Addr from "./Addr.svelte";
   import { live } from "../lib/live.svelte";
   import { ago, agoShort, arkCompact, formatInt, shortAddress } from "../lib/format";
-  import { txAmount, txAmountFor, txTypeName, txVotes } from "../lib/txinfo";
+  import { txMove, txTypeName, txVotes } from "../lib/txinfo";
+  import { unitsText } from "../lib/assets.svelte";
   import type { Transaction } from "../lib/types";
 
   let { txs, me = "", showBlock = true, flashNew = false }: { txs: Transaction[]; me?: string; showBlock?: boolean; flashNew?: boolean } = $props();
@@ -31,7 +32,8 @@
     <tbody>
       {#each txs as t (t.id)}
         {@const rec = recipients(t)}
-        {@const amt = me ? txAmountFor(t, me) : txAmount(t)}
+        {@const mv = txMove(t, me)}
+        {@const amt = mv.amount}
         <tr class:flash={flashNew && t.height === live.tip?.height}>
           <td class="nowrap"><a class="mono" href="#/transaction/{t.id}" title={t.id}><span class="id-long">{shortAddress(t.id, 6)}</span><span class="id-short">{shortAddress(t.id, 4)}</span></a><span class="t-typeinline faint"> · {txTypeName(t)}</span></td>
           <td class="muted t-age">{#if t.timestamp}<span class="wide-only">{ago(t.timestamp.unix, live.now)}</span><span class="narrow-only">{agoShort(t.timestamp.unix, live.now)}</span>{:else}<span class="faint">–</span>{/if}</td>
@@ -51,7 +53,7 @@
             {:else}<span class="faint">–</span>{/if}
           </span></td>
           <td class="right" class:green={me && amt > 0n} class:red={me && amt < 0n}>
-            {#if amt === 0n}<span class="faint">0</span>{:else}{me && amt > 0n ? "+" : ""}{me && amt < 0n ? "-" : ""}{arkCompact(amt < 0n ? -amt : amt)}<Sym />{/if}
+            {#if amt === 0n}<span class="faint">0</span>{:else}{me && amt > 0n ? "+" : ""}{me && amt < 0n ? "-" : ""}{#if mv.asset}{unitsText(amt < 0n ? -amt : amt, mv.asset.decimals, 2)}<span class="asym" title={mv.asset.id}>{mv.asset.symbol}</span>{:else}{arkCompact(amt < 0n ? -amt : amt)}<Sym />{/if}{/if}
           </td>
           <td class="right muted t-fee">{arkCompact(t.fee)}<Sym /></td>
           {#if showBlock}
@@ -66,6 +68,13 @@
 </div>
 
 <style>
+  /* a native asset's symbol after its amount, like the ROOT glyph but in text */
+  .asym {
+    margin-left: 0.3em;
+    font-size: 0.82em;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+  }
   /* columns drop out least-important first (natural table width ~880px) */
   .t-typeinline,
   .id-short {

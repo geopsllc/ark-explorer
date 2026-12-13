@@ -9,7 +9,9 @@
   import { loader } from "../lib/loader.svelte";
   import { delegateByName } from "../lib/delegates.svelte";
   import { ago, formatDate, formatInt } from "../lib/format";
-  import { txTypeName, txVotes } from "../lib/txinfo";
+  import { txMove, txTypeName, txVotes } from "../lib/txinfo";
+  import SeedbedRows, { SEEDBED_KINDS } from "../components/SeedbedRows.svelte";
+  import { loadAssets, unitsText } from "../lib/assets.svelte";
   import { mapTx } from "../lib/ice";
 
   let { id }: { id: string } = $props();
@@ -43,11 +45,26 @@
   const t = $derived(l.state.data?.tx);
   const pending = $derived(l.state.data?.pending);
   const confirmations = $derived(t?.height && live.tip ? Math.max(1, live.tip.height - t.height + 1) : (t?.confirmations ?? 0));
-  /** credits to others (transfers: the outputs) */
-  const outputs = $derived(t ? t.credits.filter((c) => c.address !== t.sender) : []);
+  /** credits to others (transfers: the outputs; a native asset's come from the body) */
+  const outputs = $derived(
+    !t ? [] : t.asset && t.typeName === "TRANSFER"
+      ? ((t.body?.outputs ?? []) as any[]).map((o) => ({ address: String(o.recipient), amount: String(o.amount) }))
+      : t.credits.filter((c) => c.address !== t.sender),
+  );
+  const mv = $derived(t ? txMove(t) : null);
+  /** Seedbed kinds lay out their own amounts; claims and refunds also show what they released */
+  const showAmount = $derived(!!t && (!SEEDBED_KINDS.has(t.typeName) || ["TIME_LOCK_CLAIM", "HTLC_CLAIM", "HTLC_REFUND"].includes(t.typeName)));
+  // asset names and decimals for anything that names a native asset
+  $effect(() => {
+    if (t && (t.asset || SEEDBED_KINDS.has(t.typeName))) void loadAssets().catch(() => {});
+  });
   const votes = $derived(t?.typeName === "VOTE" ? txVotes(t) : []);
-  const bodyExtra = $derived(t?.body && !["TRANSFER", "VOTE"].includes(t.typeName) ? t.body : null);
+  const bodyExtra = $derived(t?.body && !["TRANSFER", "VOTE"].includes(t.typeName) && !SEEDBED_KINDS.has(t.typeName) ? t.body : null);
 </script>
+
+{#snippet moved(v: string | bigint)}
+  {#if mv?.asset}<span class="num">{unitsText(v, mv.asset.decimals)}</span> <span class="muted" title={mv.asset.id}>{mv.asset.symbol}</span>{:else}<Amount value={v} />{/if}
+{/snippet}
 
 <div class="page">
   <div class="page-head">
@@ -84,7 +101,7 @@
         <div><Addr address={t.sender} full /></div>
         {#if outputs.length > 1}
           <div class="k">Recipients</div>
-          <div>{outputs.length} outputs, total <Amount value={t.amount} /></div>
+          <div>{outputs.length} outputs, total {@render moved(mv?.amount ?? 0n)}</div>
         {:else if outputs.length === 1}
           <div class="k">To</div>
           <div><Addr address={outputs[0].address} full /></div>
@@ -109,12 +126,15 @@
             {/each}
           </div>
         {/if}
-        {#if t.asset}
+        {#if SEEDBED_KINDS.has(t.typeName)}
+          <SeedbedRows {t} />
+        {:else if t.asset}
           <div class="k">Asset</div>
-          <div class="num">{t.asset.amount} <span class="faint">base units of</span> {t.asset.symbol} <span class="mono faint break">({t.asset.id})</span></div>
-        {:else}
+          <div><b>{t.asset.symbol}</b> <span class="mono faint break small">{t.asset.id}</span></div>
+        {/if}
+        {#if showAmount}
           <div class="k">Amount</div>
-          <div><Amount value={t.amount} /></div>
+          <div>{@render moved(mv?.amount ?? 0n)}</div>
         {/if}
         <div class="k">Fee</div>
         <div><Amount value={t.fee} decimals={18} /></div>
@@ -149,7 +169,7 @@
               <tr>
                 <td class="faint">{i + 1}</td>
                 <td><Addr address={p.address} full /></td>
-                <td class="right"><Amount value={p.amount} /></td>
+                <td class="right">{@render moved(p.amount)}</td>
               </tr>
             {/each}
           </tbody>
@@ -159,6 +179,9 @@
   {/if}
 </div>
 <style>
+  .small {
+    font-size: 0.85em;
+  }
   pre {
     margin: 0;
     white-space: pre-wrap;

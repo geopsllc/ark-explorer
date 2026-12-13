@@ -116,7 +116,7 @@ export function mapTx(t: any, blockId: string, height: number | undefined, ts?: 
   const recipients = [...new Set((isBlock ? credits : toOthers).map((c) => c.address))];
   // a native asset other than ROOT
   let asset: Transaction["asset"];
-  const other = ops.find((o) => o.amount && big(o.amount) > 0n && o.assetId && o.assetId !== ROOT_ASSET);
+  const other = ops.find((o) => o.amount && o.type !== "FEE" && big(o.amount) !== 0n && o.assetId && o.assetId !== ROOT_ASSET);
   if (other) {
     const moved = ops.filter((o) => o.assetId === other.assetId && big(o.amount) > 0n && o.address !== sender).reduce((s, o) => s + big(o.amount), 0n);
     asset = { id: other.assetId!, symbol: other.symbol ?? "?", decimals: Number(other.decimals ?? 0), amount: moved.toString() };

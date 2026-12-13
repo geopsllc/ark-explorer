@@ -1,4 +1,5 @@
 import { sameAddress } from "./ice";
+import { isRootAsset } from "./assets.svelte";
 import type { Block, Transaction } from "./types";
 
 const NAMES: Record<string, string> = {
@@ -22,14 +23,14 @@ const NAMES: Record<string, string> = {
   ASSET_METADATA_UPDATE: "Asset update",
   TIME_LOCK_TRANSFER: "Time lock",
   TIME_LOCK_CLAIM: "Time lock claim",
-  HTLC_LOCK: "HTLC lock",
-  HTLC_CLAIM: "HTLC claim",
-  HTLC_REFUND: "HTLC refund",
+  HTLC_LOCK: "Hash lock",
+  HTLC_CLAIM: "Hash lock claim",
+  HTLC_REFUND: "Hash lock refund",
   SWAP: "Swap",
-  AUTHORITY_PROPOSE: "Authority proposal",
-  AUTHORITY_ACCEPT: "Authority accepted",
-  AUTHORITY_CANCEL: "Authority cancelled",
-  AUTHORITY_RENOUNCE: "Authority renounced",
+  AUTHORITY_PROPOSE: "Asset handover proposed",
+  AUTHORITY_ACCEPT: "Asset handover accepted",
+  AUTHORITY_CANCEL: "Asset handover cancelled",
+  AUTHORITY_RENOUNCE: "Asset control renounced",
 };
 
 /** Human name of a transaction's kind. */
@@ -51,6 +52,45 @@ export function txAmountFor(t: Transaction, me: string): bigint {
   // the fee is shown in its own column
   if (sameAddress(t.sender, me)) sum += BigInt(t.fee || "0");
   return sum;
+}
+
+/** Kinds whose amount is what they create, burn, lock or release, not a payment to others. */
+const OWN_AMOUNT = new Set([
+  "BURN", "ASSET_CREATE", "ASSET_EXIT", "TIME_LOCK_TRANSFER", "TIME_LOCK_CLAIM",
+  "HTLC_LOCK", "HTLC_CLAIM", "HTLC_REFUND", "SWAP",
+]);
+
+/** What a transaction moves: an amount in base units, and the asset (none = ROOT). */
+export interface Move {
+  amount: bigint;
+  asset?: { id: string; symbol: string; decimals: number };
+}
+
+/**
+ * The amount to show for a transaction, in the asset it moves (a native asset when one is moved,
+ * else ROOT). With `me`: the signed change of that wallet (ROOT: the fee left out, it has its own
+ * column). Without: transfers count what reached others; creations, burns, locks, claims and
+ * swaps count what they made, destroyed, locked or released.
+ */
+export function txMove(t: Transaction, me = ""): Move {
+  const other = t.ops.find((o) => o.amount && o.type !== "FEE" && BigInt(o.amount) !== 0n && !isRootAsset(o.assetId));
+  const asset = other ? { id: other.assetId!, symbol: other.symbol ?? "?", decimals: Number(other.decimals ?? 0) } : undefined;
+  if (!asset && t.typeName !== "BLOCK" && !OWN_AMOUNT.has(t.typeName)) return { amount: me ? txAmountFor(t, me) : txAmount(t) };
+  if (!asset && t.typeName === "BLOCK") return { amount: me ? txAmountFor(t, me) : txAmount(t) };
+  const ops = t.ops.filter((o) => o.amount && o.type !== "FEE" && (asset ? o.assetId === asset.id : isRootAsset(o.assetId)));
+  if (me) {
+    let sum = 0n;
+    for (const o of ops) if (sameAddress(o.address, me)) sum += BigInt(o.amount!);
+    return { amount: sum, asset };
+  }
+  let pos = 0n;
+  let neg = 0n;
+  for (const o of ops) {
+    const v = BigInt(o.amount!);
+    if (v > 0n && (OWN_AMOUNT.has(t.typeName) || !sameAddress(o.address, t.sender))) pos += v;
+    if (v < 0n) neg -= v;
+  }
+  return { amount: pos || neg, asset };
 }
 
 /** The validators a vote names, with basis points (an empty list withdraws the vote). */

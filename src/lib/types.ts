@@ -111,10 +111,31 @@ export interface Wallet {
   /** other assets held */
   assets: { id: string; symbol: string; decimals: number; balance: string }[];
   locks?: { asRecipient: number; asSender: number };
+  /** the open locks, read only when there are any (relay /account/locks + /lock each) */
+  lockList?: LockRow[];
 }
 
 export interface Paged<T> {
   data: T[];
   totalCount: number;
   pageCount: number;
+}
+
+/** A time lock or hash lock the wallet sent or can claim. */
+export interface LockRow {
+  id: string;
+  kind: string;
+  role: "sender" | "recipient";
+  assetId: string;
+  symbol: string;
+  decimals: number;
+  amount: string;
+  sender: string;
+  recipient: string;
+  claimable: boolean;
+  state?: string;
+  unlockSlot?: number;
+  expiryHeight?: number;
+  createdTx?: string;
+  createdHeight?: number;
 }

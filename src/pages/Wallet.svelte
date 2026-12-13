@@ -15,7 +15,9 @@
   import { loader } from "../lib/loader.svelte";
   import { delegateByName, delegateByPk, forgingHealth, missed, missedCount, missedSinceLastBlock } from "../lib/delegates.svelte";
   import { route, setQuery } from "../lib/router.svelte";
-  import { ago, arkCompact, formatInt } from "../lib/format";
+  import { ago, arkCompact, countdown, formatDate, formatInt } from "../lib/format";
+  import { assetOf, isRootAsset, loadAssets, unitsText } from "../lib/assets.svelte";
+  import { slotMs } from "../lib/chain";
   import { involves } from "../lib/txinfo";
   import { ADDRESS } from "../lib/search";
   import type { Transaction } from "../lib/types";
@@ -51,11 +53,55 @@
       const b = await relay("/account/balance", { account_identifier: { address } }, "interactive", signal);
       balance = rootBalanceOf(b.balances) ?? "0";
     }
-    return mapAccount({ ...d, address: d.address ?? address }, balance);
+    const acc = mapAccount({ ...d, address: d.address ?? address }, balance);
+    // open time locks and hash locks: listed with their unlock times (only when there are any)
+    if (acc.locks && acc.locks.asRecipient + acc.locks.asSender > 0) {
+      try {
+        const r = await relay("/account/locks", { account_identifier: { address: acc.address }, limit: 100 }, "interactive", signal);
+        const list: any[] = r.locks ?? [];
+        const ids = [...new Set(list.map((l) => String(l.lock_id)))].slice(0, 30);
+        const detail = new Map<string, any>();
+        await Promise.all(ids.map(async (lid) => {
+          try {
+            detail.set(lid, (await relay("/lock", { lock_id: lid }, "interactive", signal)).lock);
+          } catch {
+            /* the list's own fields are enough to show it */
+          }
+        }));
+        // a lock to itself is listed twice (as sender and as recipient): once is enough
+        const seen = new Set<string>();
+        acc.lockList = list.filter((l) => !(l.sender === l.recipient && seen.has(String(l.lock_id))) && (seen.add(String(l.lock_id)), true)).map((l) => {
+          const x = detail.get(String(l.lock_id)) ?? {};
+          return {
+            id: String(l.lock_id),
+            kind: String(l.kind ?? x.kind ?? "lock"),
+            role: l.role === "sender" ? "sender" : "recipient",
+            assetId: String(l.currency?.metadata?.asset_id ?? ""),
+            symbol: String(l.currency?.symbol ?? "?"),
+            decimals: Number(l.currency?.decimals ?? 0),
+            amount: String(l.amount ?? "0"),
+            sender: String(l.sender ?? x.sender ?? ""),
+            recipient: String(l.recipient ?? x.recipient ?? ""),
+            claimable: !!l.claimable_now,
+            state: x.state,
+            unlockSlot: x.unlock_slot ?? undefined,
+            expiryHeight: x.expiry_height ?? undefined,
+            createdTx: x.created?.transaction_identifier?.hash,
+            createdHeight: x.created?.height,
+          };
+        });
+      } catch {
+        /* the count still shows */
+      }
+    }
+    return acc;
   });
   untrack(() => w.run());
 
   const wallet = $derived(w.state.data);
+  $effect(() => {
+    if (wallet?.assets.length) void loadAssets().catch(() => {});
+  });
   const kw = $derived(knownWallet(wallet?.address ?? id));
   const address = $derived(wallet?.address ?? (ADDRESS.test(id.toLowerCase()) ? id.toLowerCase() : ""));
   const del = $derived(wallet?.validator);
@@ -220,11 +266,7 @@
             {/each}
           </div>
         {/if}
-        {#if wallet.assets.length}
-          <div class="k">Other assets</div>
-          <div>{#each wallet.assets as a, i}{#if i}, {/if}<span class="num">{a.balance}</span> <span class="faint">base units of</span> {a.symbol}{/each}</div>
-        {/if}
-        {#if wallet.locks && wallet.locks.asRecipient + wallet.locks.asSender > 0}
+        {#if wallet.locks && wallet.locks.asRecipient + wallet.locks.asSender > 0 && !wallet.lockList}
           <div class="k">Open locks</div>
           <div>{wallet.locks.asRecipient} to claim · {wallet.locks.asSender} sent</div>
         {/if}
@@ -234,6 +276,59 @@
         {/if}
       </div>
     </div>
+
+    {#if wallet.assets.length}
+      <div class="card" style="margin-bottom:18px">
+        <div class="card-head"><h2>Assets <span class="faint">{wallet.assets.length}</span></h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Asset</th><th class="hide-sm">Asset ID</th><th class="right">Balance</th></tr></thead>
+            <tbody>
+              {#each wallet.assets as a (a.id)}
+                {@const info = assetOf(a.id)}
+                <tr>
+                  <td><b>{a.symbol}</b>{#if info?.name && info.name !== a.symbol} <span class="muted">· {info.name}</span>{/if}</td>
+                  <td class="hide-sm"><span class="mono faint">{a.id.slice(0, 10)}…{a.id.slice(-6)}</span> <Copy text={a.id} /></td>
+                  <td class="right"><span class="num">{unitsText(a.balance, a.decimals)}</span> <span class="muted">{a.symbol}</span></td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    {/if}
+
+    {#if wallet.lockList?.length}
+      <div class="card" style="margin-bottom:18px">
+        <div class="card-head"><h2>Locks <span class="faint">{wallet.lockList.length}</span></h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Kind</th><th>Direction</th><th class="right">Amount</th><th>Unlocks</th><th class="right hide-sm">Created</th></tr></thead>
+            <tbody>
+              {#each wallet.lockList as l (l.id + l.role)}
+                {@const ms = l.unlockSlot !== undefined ? slotMs(l.unlockSlot) : 0}
+                <tr>
+                  <td>{l.kind === "time-lock" ? "Time lock" : l.kind === "hash-lock" || l.kind === "htlc" ? "Hash lock" : l.kind}</td>
+                  <td>
+                    {#if l.sender === l.recipient}<span class="muted">to itself</span>
+                    {:else if l.role === "recipient"}<span class="muted">from</span> <Addr address={l.sender} />
+                    {:else}<span class="muted">to</span> <Addr address={l.recipient} />{/if}
+                  </td>
+                  <td class="right">{#if isRootAsset(l.assetId)}<Amount value={l.amount} decimals={18} />{:else}<span class="num">{unitsText(l.amount, l.decimals)}</span> <span class="muted">{l.symbol}</span>{/if}</td>
+                  <td>
+                    {#if l.claimable}<span class="green">claimable now</span>
+                    {:else if ms}{formatDate(ms / 1000)} <span class="faint">· in {countdown(Math.max(0, ms - live.now))}</span>
+                    {:else if l.expiryHeight}expires at block #{formatInt(l.expiryHeight)}
+                    {:else}<span class="faint">locked</span>{/if}
+                  </td>
+                  <td class="right hide-sm">{#if l.createdTx}<a href="#/transaction/{l.createdTx}">#{formatInt(l.createdHeight ?? 0)}</a>{:else}<span class="faint">–</span>{/if}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    {/if}
 
     <div class="card">
       <div class="card-head">
