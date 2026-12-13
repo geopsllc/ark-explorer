@@ -95,8 +95,8 @@ Method (per delegate)
    same count between payouts (211); a timer pool varies (208-214) with an even ARK per hour; a
    fixed-period pool varies more (hash: 191-209, it pays 211-block chunks from a backlog) with an
    even ARK per payout. Both readings are tried on the ordinary payouts and the one that makes them
-   most even is used; when the gaps vary by less than 1.5 h they can't be told apart and the time
-   since the last payout is used.
+   most even (by median spread, so one payout still being sent can't swing it) is used; when
+   neither is clearly more even, the time since the last payout is used.
 
 14. Fees. Some scripts share rewards + fees, others keep the fees and share block rewards only.
    Fees are ~0.04% of forged on mainnet today, too little to matter; once they reach 0.25%, the
@@ -458,7 +458,7 @@ def period_model(addr, boundary_run, runs_window, per_run):
             out.append(amt)
             hrs.append(h)
         j += n
-    if len(out) < 4 or max(hrs) - min(hrs) < 1.5:     # too even to tell the two apart
+    if len(out) < 4:
         return None
     # the period's own block count, read from what each payout sends out in all when that is
     # within a few blocks of the most a day holds (hash: 210 blocks, 420 ARK, not 211)
@@ -468,8 +468,10 @@ def period_model(addr, boundary_run, runs_window, per_run):
     alt = [per_block * period_blocks * (b - a) for a, b in zip(k, k[1:])]
 
     def cv(xs):
-        m = statistics.mean(xs)
-        return statistics.pstdev(xs) / m if m else None
+        # median spread, not the standard deviation: one payout still being sent (hash: 317 of 420
+        # ARK out, the operator's part not yet) must not make a fixed-period pool read as a timer
+        m = statistics.median(xs)
+        return statistics.median(abs(x - m) for x in xs) / m if m else None
 
     a, b = cv([o / h for o, h in zip(out, hrs)]), cv(out)
     if a is None or b is None or b >= 0.5 * a:
@@ -477,12 +479,15 @@ def period_model(addr, boundary_run, runs_window, per_run):
     return alt, nom
 
 
-def voter_ratios(voters, V, addr, boundary_run, runs_window, per_run, v_runs=None, minus=0, w_runs=None):
+def voter_ratios(voters, V, addr, boundary_run, runs_window, per_run, v_runs=None, minus=0, o_runs=None):
     """-> {address: (ratio, due at 100%)} measured between each voter's own payouts (method 4).
     v_runs: votes at each payout ([boundary] + window), so interval j is owed on v_runs[j + 1]
-    (method 11). minus: operator-owned votes left out of the split (method 12). w_runs: {voter:
-    [weight in interval j]} for voters whose balance moved (method 11)."""
-    w_runs = w_runs or {}
+    (method 11). minus: operator-owned votes left out of the split (method 12). o_runs: {voter:
+    [its part of interval j's forged]} for voters who joined, left or moved funds in it: their
+    weight over the votes at each moment they voted, not over the interval's average votes (a
+    498k voter that left deadblock 2.5 h into a day was owed on the 1.65M votes of those hours,
+    not on the day's 1.19M, and read 76% instead of 80%)."""
+    o_runs = o_runs or {}
     cum = [0]
     for p in per_run:
         cum.append(cum[-1] + p["forged"])
@@ -497,9 +502,9 @@ def voter_ratios(voters, V, addr, boundary_run, runs_window, per_run, v_runs=Non
         if last > first and voters[a] > 0:
             got = sum(amt for i, amt in h if i > first)
             if v_runs:
-                w = w_runs.get(a)
-                due = sum((w[j] if w else voters[a]) * per_run[j]["forged"] / (v_runs[j + 1] - minus)
-                          for j in range(first, last))
+                o = o_runs.get(a)
+                due = sum((o[j] * v_runs[j + 1] if o else voters[a]) * per_run[j]["forged"]
+                          / (v_runs[j + 1] - minus) for j in range(first, last))
             else:
                 due = (cum[last] - cum[first]) * voters[a] / (V - minus)
             out[a] = (got / due, due)
@@ -602,7 +607,7 @@ def estimate_delay(samples, est, rate_per_s, V, voters):
 
 
 def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None,
-            side=None, transfers_only=False, v_window=None, joined=None, v_runs=None, w_runs=None):
+            side=None, transfers_only=False, v_window=None, joined=None, v_runs=None, o_runs=None):
     """side: {address: amount} single transfers sent during the window by a multipayment payer
     (operator income). transfers_only: the payer pays everyone with single transfers."""
     side = side or {}
@@ -652,7 +657,7 @@ def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None
     basis = forged["per_run"]
 
     def measure(minus=0):
-        ratios = voter_ratios(voters, V, addr, boundary_run, runs_window, basis, v_runs, minus, w_runs)
+        ratios = voter_ratios(voters, V, addr, boundary_run, runs_window, basis, v_runs, minus, o_runs)
         cap = detect_cap(paid, voters, addr)
         capped = set(cap[1]) if cap else set()
         pool = [(r, voters[a], due) for a, (r, due) in ratios.items() if a not in capped]
@@ -935,12 +940,30 @@ def split_payouts(txs, voters):
     return txs, [], True
 
 
+def drop_partial(addr, brun, win):
+    """The newest payout when it is still being sent: pools that pay in parts hours apart (hash:
+    voters first, the operator's part later) would read it as a low payout. It is left out when it
+    is below the others both in ARK and in ARK per hour (a pool paying the time since the last
+    payout sends less after a short gap, but not less per hour)."""
+    if len(win) <= MIN_RUNS:
+        return win
+    ts = [brun["ts"]] + [r["ts"] for r in win]
+    out = [sum(a for x, a in r["pays"].items() if x != addr) for r in win]
+    hrs = [max((b - a) / 3600, 0.1) for a, b in zip(ts, ts[1:])]
+    m_out = statistics.median(out[:-1])
+    m_rate = statistics.median(o / h for o, h in zip(out[:-1], hrs[:-1]))
+    if out[-1] < 0.9 * m_out and out[-1] / hrs[-1] < 0.9 * m_rate:
+        return win[:-1]
+    return win
+
+
 def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=None):
     run_txs, singles, transfers_only = split_payouts(txs, voters)
     picked = pick_window(group_runs(run_txs), now)
     if not picked:
         return None
     brun, win = picked
+    win = drop_partial(delegate["address"], brun, win)
     side = defaultdict(int)
     for t in singles:
         if brun["ts"] < t["ts"] <= win[-1]["last"]:
@@ -1012,25 +1035,30 @@ def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=
     moved = {w: [(ts, d) for ts, d in big.get(w, ()) if ts > start and voting(w, ts)] for w in voters}
     moved = {w: ms for w, ms in moved.items() if ms}
     weighted = list(moved) + [w for w in former if w in paid_in_win]
-    w_runs, w_voters = {}, dict(voters)
+    w_runs, o_runs, w_voters = {}, {}, dict(voters)
+    ev_ts = sorted({ts for ts, _ in events})
     for w in weighted:
         is_former = w not in voters
-        pts = sorted({ts for ts, _ in big.get(w, ())} | {x for sp in spans.get(w, []) for x in sp if x})
-        ws = []
+        pts = sorted({ts for ts, _ in big.get(w, ())} | {x for sp in spans.get(w, []) for x in sp if x}
+                     | set(ev_ts))
+        ws, os_ = [], []
         for a, b in zip(run_ts, run_ts[1:]):
             a, b = a - shift, b - shift
             cuts = [a] + [t for t in pts if a < t < b] + [b]
-            # the balance through (x, y] is the one after x; voting is the same all through it
-            ws.append(sum((bal_at(w, x) if not is_former or voting(w, y) else 0) * (y - x)
-                          for x, y in zip(cuts, cuts[1:])) / max(1, b - a))
+            # the balance and the votes through (x, y] are the ones after x; voting is the same all
+            # through it. o: its part of each block, b / votes at that block (true block weight)
+            bal = [(bal_at(w, x) if not is_former or voting(w, y) else 0, x, y) for x, y in zip(cuts, cuts[1:])]
+            ws.append(sum(v * (y - x) for v, x, y in bal) / max(1, b - a))
+            os_.append(sum(v / max(votes_at(x), 1) * (y - x) for v, x, y in bal) / max(1, b - a))
         w_runs[w] = ws
+        o_runs[w] = os_
         w_voters[w] = max(0, int(sum(ws) / len(ws))) if ws else base[w]
     # current voters who (re)joined during or after the window are not owed for all of it; former
     # voters are left out of redirect matching the same way
     joined = {w for w in voters if (latest_join(votes.get(w, []), pk) or 0) > t0} | set(former)
     res = analyze(delegate, w_voters, win, brun, forged, now, payer=payer, side=dict(side),
                   transfers_only=transfers_only, v_window=v_win,
-                  joined=joined, v_runs=v_runs, w_runs=w_runs)
+                  joined=joined, v_runs=v_runs, o_runs=o_runs)
     # former voters the last payout left out: the pool pays only wallets still voting at payout
     # time, so the time since their last payout is kept (itsanametoo: a 432k voter that left 7 h
     # before the daily payout got nothing for its last 17 h)
@@ -1108,7 +1136,10 @@ def with_delay(c, delegate, voters, payer, txs, now, reward, res, votes):
     if delay["delay_h"] and delay["delay_h"] >= 1:
         again = evaluate_payer(c, delegate, voters, payer, txs, now, reward,
                                shift=int(delay["delay_h"] * 3600), votes=votes)
-        if again and again["status"] in SHARING:
+        # kept only if it fits the payouts at least as well: a delay of an hour or two measured
+        # from new voters can be noise (cams: 1.2 h, but a voter that left was paid exactly up to
+        # its leaving; shifted it read 95.9% instead of 98%)
+        if again and again["status"] in SHARING and (again.get("confidence") or 0) >= (res.get("confidence") or 0):
             again["flags"] += [f for f in res["flags"] if f.startswith("pays from a separate wallet")]
             res = again
     res["delay"] = delay
