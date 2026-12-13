@@ -25,7 +25,7 @@
 
   let { id }: { id: string } = $props();
 
-  type Tab = "all" | "sent" | "received" | "rewards" | "voters";
+  type Tab = "all" | "sent" | "received" | "forged" | "voters";
   const SIZE = 25;
   const tab = $derived((route.query.tab as Tab) || "all");
   const page = $derived(Math.max(1, parseInt(route.query.page ?? "1", 10) || 1));
@@ -190,7 +190,7 @@
     { key: "all", label: "Transactions" },
     { key: "sent", label: "Sent" },
     { key: "received", label: "Received" },
-    ...(del ? [{ key: "rewards", label: "Rewards" }, { key: "voters", label: "Voters" }] : []),
+    ...(del ? [{ key: "forged", label: "Forged" }, { key: "voters", label: "Voters" }] : []),
   ]);
 </script>
 
