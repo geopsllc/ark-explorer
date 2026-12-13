@@ -141,7 +141,7 @@
   <div class="page-head">
     <div style="min-width:0">
       <h1>{del?.username ?? kw?.name ?? "Wallet"}</h1>
-      <p class="mono break">{wallet?.address ?? id} {#if wallet}<Copy text={wallet.address} />{/if}</p>
+      <p class="mono break head-addr">{wallet?.address ?? id} {#if wallet}<Copy text={wallet.address} />{/if}</p>
     </div>
     {#if del}
       <div>
@@ -214,8 +214,6 @@
 
     <div class="card" style="margin-bottom:18px">
       <div class="kv">
-        <div class="k">Address</div>
-        <div class="mono break">{wallet.address}</div>
         <div class="k">Public key</div>
         <div class="mono break">{wallet.publicKey ?? "not revealed yet (no outgoing transactions)"}</div>
         <div class="k">Nonce</div>
@@ -267,3 +265,9 @@
     </div>
   {/if}
 </div>
+
+<style>
+  .head-addr {
+    color: var(--text);
+  }
+</style>
