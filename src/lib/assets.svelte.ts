@@ -17,6 +17,10 @@ export interface AssetInfo {
   supply: string;
   issued: string;
   burned: string;
+  /** moved to another chain (ASSET_EXIT), base units */
+  migratedOut: string;
+  /** held in open time locks and hash locks, base units */
+  locked: string;
   /** "fixed", "protocol", … */
   policy?: string;
   creator?: string;
@@ -40,6 +44,8 @@ function mapAsset(a: any): AssetInfo {
     supply: String(a.supply ?? "0"),
     issued: String(a.counters?.issued ?? a.supply ?? "0"),
     burned: String(a.counters?.burned ?? "0"),
+    migratedOut: String(a.counters?.migrated_out ?? "0"),
+    locked: String(a.locked ?? "0"),
     policy: a.supply_policy ? String(a.supply_policy) : undefined,
     creator: a.created?.creator,
     createdHeight: a.created?.height,
@@ -61,12 +67,14 @@ export function loadAssets(force = false): Promise<void> {
     const byId: Record<string, AssetInfo> = {};
     for (let offset = 0; offset < 10_000; ) {
       const r = await relay("/asset/list", { offset, limit: 100 }, "background");
-      for (const a of r.assets ?? []) {
+      const got: any[] = r.assets ?? [];
+      for (const a of got) {
         const m = mapAsset(a);
         byId[m.id] = m;
       }
-      if (r.next_offset === undefined || r.next_offset === null || !(r.assets ?? []).length) break;
-      offset = Number(r.next_offset);
+      // the answer carries total_count, no next_offset
+      offset += got.length;
+      if (!got.length || offset >= Number(r.total_count ?? 0)) break;
     }
     assetReg.byId = byId;
     assetReg.loaded = true;
@@ -97,4 +105,16 @@ export function unitsText(value: string | bigint, decimals: number, maxFrac = 6)
   const cut = frac.slice(0, maxFrac).replace(/0+$/, "");
   frac = cut || (v / d === 0n ? frac.replace(/0+$/, "") : "");
   return (neg ? "-" : "") + whole + (frac ? "." + frac : "");
+}
+
+/** Every asset, ROOT first, then oldest first. */
+export const assetList = () =>
+  Object.values(assetReg.byId).sort((a, b) => (isRootAsset(a.id) ? -1 : isRootAsset(b.id) ? 1 : (a.createdHeight ?? 0) - (b.createdHeight ?? 0)));
+
+/** An asset by id, or by symbol when only one asset has it (symbols need not be unique). */
+export function findAsset(q: string): AssetInfo | undefined {
+  const s = q.trim();
+  if (/^[0-9a-f]{64}$/i.test(s)) return assetOf(s.toLowerCase());
+  const hits = Object.values(assetReg.byId).filter((a) => a.symbol.toLowerCase() === s.toLowerCase());
+  return hits.length === 1 ? hits[0] : undefined;
 }

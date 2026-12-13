@@ -1,6 +1,7 @@
 import { indexer, notFound, relay } from "./api";
 import { delegateByName } from "./delegates.svelte";
 import { knownByName } from "./known.svelte";
+import { findAsset, loadAssets } from "./assets.svelte";
 
 /** IceRoot addresses: bech32m with the testnet prefix tice1 (63 characters). */
 export const ADDRESS = /^tice1[02-9ac-hj-np-z]{58}$/;
@@ -13,6 +14,9 @@ export async function search(input: string): Promise<string | null> {
   if (/^\d+$/.test(q)) return `#/block/${q}`;
   if (/^(0x)?[0-9a-fA-F]{64}$/.test(q)) {
     const id = q.replace(/^0x/, "").toLowerCase();
+    // an asset's id (the registry is one cached request)
+    await loadAssets().catch(() => {});
+    if (findAsset(id)) return `#/asset/${id}`;
     const t = await indexer("/search/transactions", { transaction_identifier: { hash: id }, limit: 1 });
     // a block's hash also finds its block-level transaction
     const hit = (t.transactions ?? [])[0];
@@ -29,6 +33,12 @@ export async function search(input: string): Promise<string | null> {
   if (d) return `#/wallet/${d.address}`;
   const k = knownByName(q);
   if (k) return `#/wallet/${k.address}`;
+  // an asset's symbol, when only one asset has it
+  if (/^[a-z0-9]{1,12}$/i.test(q)) {
+    await loadAssets().catch(() => {});
+    const a = findAsset(q);
+    if (a) return `#/asset/${a.id}`;
+  }
   // a name any account can hold
   if (/^[a-z0-9_.-]{1,32}$/i.test(q)) {
     try {

@@ -130,7 +130,7 @@
           <SeedbedRows {t} />
         {:else if t.asset}
           <div class="k">Asset</div>
-          <div><b>{t.asset.symbol}</b> <span class="mono faint break small">{t.asset.id}</span></div>
+          <div><a href="#/asset/{t.asset.id}"><b>{t.asset.symbol}</b></a> <span class="mono faint break small">{t.asset.id}</span></div>
         {/if}
         {#if showAmount}
           <div class="k">Amount</div>

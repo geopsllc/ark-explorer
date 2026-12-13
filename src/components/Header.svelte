@@ -8,6 +8,7 @@
   import { dir } from "../lib/delegates.svelte";
   import { known, knownLabel } from "../lib/known.svelte";
   import type { Delegate } from "../lib/types";
+  import { assetList, assetReg, loadAssets } from "../lib/assets.svelte";
 
   let q = $state("");
   let busy = $state(false);
@@ -19,6 +20,7 @@
     { href: "#/blocks", label: "Blocks", match: ["blocks", "block"] },
     { href: "#/transactions", label: "Transactions", match: ["transactions", "transaction"] },
     { href: "#/wallets", label: "Wallets", match: ["wallets", "wallet"] },
+    { href: "#/assets", label: "Assets", match: ["assets", "asset"] },
   ];
 
   // ----- validator name suggestions -----
@@ -29,6 +31,8 @@
   interface Suggestion {
     name: string;
     address: string;
+    /** where it leads (default: the address's wallet page) */
+    href?: string;
     meta: string;
     cls: string;
     order: number;
@@ -47,6 +51,7 @@
         order: (d.isResigned ? 1e9 : 0) + (d.rank || 1000 + (d.voteRank ?? 1e7)),
       })),
       ...known.list.map((k) => ({ name: k.name, address: k.address, meta: knownLabel(k), cls: "known", order: 5e8 })),
+      ...(assetReg.loaded ? assetList() : []).map((x) => ({ name: x.symbol, address: x.id, href: `#/asset/${x.id}`, meta: x.name && x.name !== x.symbol ? `asset · ${x.name}` : "asset", cls: "asset", order: 6e8 })),
     ];
     const exact: Suggestion[] = [];
     const starts: Suggestion[] = [];
@@ -64,7 +69,7 @@
   const showList = $derived(open && suggestions.length > 0);
 
   function pick(d: Suggestion) {
-    location.hash = `#/wallet/${d.address}`;
+    location.hash = d.href ?? `#/wallet/${d.address}`;
     q = "";
     open = false;
     sel = -1;
@@ -133,14 +138,18 @@
     <form class="search" onsubmit={submit}>
       <input
         class="text"
-        placeholder="Address, validator, name, tx or block"
+        placeholder="Address, validator, name, asset, tx or block"
         bind:value={q}
         oninput={() => {
           err = "";
           open = true;
           sel = -1;
         }}
-        onfocus={() => (open = true)}
+        onfocus={() => {
+          open = true;
+          // asset symbols in the suggestions (one cached request)
+          loadAssets().catch(() => {});
+        }}
         onblur={() => (open = false)}
         onkeydown={keydown}
         aria-label="Search"
@@ -244,7 +253,7 @@
   }
   .search {
     flex: 1;
-    min-width: 220px;
+    min-width: 180px;
     position: relative;
   }
   .search input {
@@ -295,7 +304,8 @@
   .smeta.active {
     color: var(--green);
   }
-  .smeta.known {
+  .smeta.known,
+  .smeta.asset {
     color: var(--accent);
   }
   .smeta.resigned {
@@ -318,7 +328,8 @@
     color: inherit;
     font-variant-numeric: tabular-nums;
   }
-  @media (max-width: 800px) {
+  /* five nav items: below 1000px the search takes its own row */
+  @media (max-width: 1000px) {
     .inner {
       padding: 10px 12px;
       gap: 10px;
@@ -334,6 +345,11 @@
     }
     nav a {
       padding: 6px 8px;
+    }
+  }
+  @media (max-width: 370px) {
+    nav a {
+      padding: 6px 5px;
     }
   }
 </style>

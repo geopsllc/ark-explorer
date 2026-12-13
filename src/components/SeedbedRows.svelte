@@ -51,7 +51,7 @@
   {@const x = info(id)}
   <div class="k">Asset</div>
   <div>
-    {#if isRootAsset(id)}ROOT{:else}<b>{x?.symbol ?? "?"}</b>{#if x?.name && x.name !== x.symbol} <span class="muted">· {x.name}</span>{/if}
+    {#if isRootAsset(id)}<a href="#/asset/{id || "0".repeat(64)}">ROOT</a>{:else}<a href="#/asset/{id}"><b>{x?.symbol ?? "?"}</b></a>{#if x?.name && x.name !== x.symbol}<span class="muted">&nbsp;· {x.name}</span>{/if}
       <div class="mono faint break small">{id} <Copy text={id} /></div>{/if}
   </div>
 {/snippet}

@@ -287,7 +287,7 @@
               {#each wallet.assets as a (a.id)}
                 {@const info = assetOf(a.id)}
                 <tr>
-                  <td><b>{a.symbol}</b>{#if info?.name && info.name !== a.symbol} <span class="muted">· {info.name}</span>{/if}</td>
+                  <td><a href="#/asset/{a.id}"><b>{a.symbol}</b></a>{#if info?.name && info.name !== a.symbol}<span class="muted">&nbsp;· {info.name}</span>{/if}</td>
                   <td class="hide-sm"><span class="mono faint">{a.id.slice(0, 10)}…{a.id.slice(-6)}</span> <Copy text={a.id} /></td>
                   <td class="right"><span class="num">{unitsText(a.balance, a.decimals)}</span> <span class="muted">{a.symbol}</span></td>
                 </tr>
