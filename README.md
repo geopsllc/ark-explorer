@@ -84,7 +84,7 @@ so unpack them straight into a folder your webserver serves:
 
 ```bash
 mkdir -p /var/www/mainsail-explorer
-curl -L https://github.com/geopsllc/ark-explorer/releases/download/mainsail-v0.1.0/ark-explorer-mainsail.tar.gz \
+curl -L https://github.com/geopsllc/ark-explorer/releases/download/mainsail-v0.1.1/ark-explorer-mainsail.tar.gz \
   | tar -xz -C /var/www/mainsail-explorer
 ```
 
