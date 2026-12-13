@@ -13,6 +13,7 @@
   import SeedbedRows, { SEEDBED_KINDS } from "../components/SeedbedRows.svelte";
   import { loadAssets, unitsText } from "../lib/assets.svelte";
   import { mapTx } from "../lib/ice";
+  import { claimSources, isClaim } from "../lib/lockcache.svelte";
 
   let { id }: { id: string } = $props();
 
@@ -97,15 +98,23 @@
         {/if}
         <div class="k">Type</div>
         <div>{txTypeName(t)}</div>
-        <div class="k">From</div>
-        <div><Addr address={t.sender} full /></div>
-        {#if outputs.length > 1}
+        {#if isClaim(t)}
+          {@const src = claimSources(t)}
+          <div class="k">From</div>
+          <div>{#if src === undefined}<span class="faint">loading…</span>{:else if src.length}{#each src as a, i}{#if i}<br />{/if}<Addr address={a} full />{/each}<div class="faint small">locked it; claimed by the recipient below</div>{:else}<span class="faint">unknown</span>{/if}</div>
+          <div class="k">To</div>
+          <div><Addr address={t.sender} full /></div>
+        {:else}
+          <div class="k">From</div>
+          <div><Addr address={t.sender} full /></div>
+        {/if}
+        {#if !isClaim(t) && outputs.length > 1}
           <div class="k">Recipients</div>
           <div>{outputs.length} outputs, total {@render moved(mv?.amount ?? 0n)}</div>
-        {:else if outputs.length === 1}
+        {:else if !isClaim(t) && outputs.length === 1}
           <div class="k">To</div>
           <div><Addr address={outputs[0].address} full /></div>
-        {:else if t.recipient}
+        {:else if !isClaim(t) && t.recipient}
           <div class="k">To</div>
           <div><Addr address={t.recipient} full /></div>
         {/if}

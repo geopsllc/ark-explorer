@@ -6,10 +6,13 @@
   import { txMove, txTypeName, txVotes } from "../lib/txinfo";
   import { unitsText } from "../lib/assets.svelte";
   import type { Transaction } from "../lib/types";
+  import { claimSources, isClaim } from "../lib/lockcache.svelte";
 
   let { txs, me = "", showBlock = true, flashNew = false }: { txs: Transaction[]; me?: string; showBlock?: boolean; flashNew?: boolean } = $props();
 
   function recipients(t: Transaction): string[] {
+    // a claim pays its signer
+    if (isClaim(t)) return [t.sender];
     const others = [...new Set(t.credits.filter((c) => c.address !== t.sender).map((c) => c.address))];
     return t.recipient ? [t.recipient] : others;
   }
@@ -44,7 +47,12 @@
               {#if v.length}<span class="vote green" title={v.map((x) => `${x.validator} ${x.basisPoints / 100}%`).join(", ")}>{v.length} validators</span>{/if}
             {/if}{#if t.asset}<span class="vote" title={t.asset.id}>{t.asset.symbol}</span>{/if}</span>
           </td>
-          <td class="t-from"><span class="trunc" style="--trunc:150px"><Addr address={t.sender} self={me} /></span></td>
+          <td class="t-from"><span class="trunc" style="--trunc:150px">
+            {#if isClaim(t)}
+              {@const src = claimSources(t)}
+              {#if src === undefined}<span class="faint">…</span>{:else if src.length === 1}<Addr address={src[0]} self={me} />{:else if src.length > 1}<span class="muted">{src.length} senders</span>{:else}<span class="faint">–</span>{/if}
+            {:else}<Addr address={t.sender} self={me} />{/if}
+          </span></td>
           <td class="t-to"><span class="trunc" style="--trunc:150px">
             {#if rec.length > 1}
               <span class="muted">{rec.length} recipients</span>
