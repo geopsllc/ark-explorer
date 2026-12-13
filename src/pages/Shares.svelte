@@ -111,9 +111,9 @@
   function reward(d: Row, x: number): { day: number | null; note?: string } {
     if (isDark(d)) return { day: null, note: "not paying" };
     if (!x) return { day: null };
-    if (d.minArk && x < d.minArk) return { day: 0, note: `below the ~${formatInt(Math.round(d.minArk))} TARK minimum` };
+    if (d.minArk && x < d.minArk) return { day: 0, note: `below the ~${formatInt(Math.round(d.minArk))} TѦ minimum` };
     const w = d.capArk ? Math.min(x, d.capArk) : x;
-    return { day: ((d.shareRaw / 100) * d.forgedPerDay * w) / (votesOf(d) + x), note: d.capArk && x > d.capArk ? `capped at ~${formatInt(d.capArk)} TARK` : undefined };
+    return { day: ((d.shareRaw / 100) * d.forgedPerDay * w) / (votesOf(d) + x), note: d.capArk && x > d.capArk ? `capped at ~${formatInt(d.capArk)} TѦ` : undefined };
   }
 
   const rows = $derived.by(() => {
@@ -185,7 +185,7 @@
       <div class="stat">
         <div class="label">Best for {compact(amount)}<Sym /></div>
         <div class="value">{best ? best.d.username : "–"}</div>
-        <div class="sub">{best?.r.day ? `${fmtArk(best.r.day)} TARK a day` : ""}</div>
+        <div class="sub">{best?.r.day ? `${fmtArk(best.r.day)} TѦ a day` : ""}</div>
       </div>
       <div class="stat">
         <div class="label">Gone dark</div>
@@ -204,7 +204,7 @@
             {/each}
           </div>
           <label class="amount">
-            <input class="text num" inputmode="decimal" bind:value={amountText} aria-label="Amount to vote (TARK)" />
+            <input class="text num" inputmode="decimal" bind:value={amountText} aria-label="Amount to vote (TѦ)" />
             <Sym />
           </label>
         </div>
@@ -220,7 +220,7 @@
               <th class="right hide-sm" title="Yearly return of the daily reward, not compounded">APR</th>
               <th class="hide-md">Payouts</th>
               <th class="right hide-md" title="Longest wait from voting to the first payout: the payout delay (none or whole days) plus one payout interval">First payout</th>
-              <th class="right sort hide-lg" onclick={() => sortBy("voters")} title="Voters paid / voters with at least 1 TARK">Voters{sort === "voters" ? (desc ? " ↓" : " ↑") : ""}</th>
+              <th class="right sort hide-lg" onclick={() => sortBy("voters")} title="Voters paid / voters with at least 1 TѦ">Voters{sort === "voters" ? (desc ? " ↓" : " ↑") : ""}</th>
               <th class="right sort hide-lg" onclick={() => sortBy("votes")}>Votes{sort === "votes" ? (desc ? " ↓" : " ↑") : ""}</th>
               <th class="right sort hide-xs" onclick={() => sortBy("last")} title="Time since the last payout">Last{sort === "last" ? (desc ? " ↓" : " ↑") : ""}</th>
             </tr>

@@ -5,8 +5,8 @@ export const NETWORK = "Mainsail testnet";
 export const PRIMARY_API = "https://testnet.mainsailhq.com/api";
 /** The transaction pool API (unconfirmed transactions live here, not in the main API). */
 export const POOL_API = "https://testnet.mainsailhq.com/tx/api";
-/** Currency name shown after amounts (the testnet token; the API calls it "ARK", symbol "TѦ"). */
-export const SYMBOL = "TARK";
+/** Currency glyph shown after amounts: TѦ, as in ARK Wallet (the token is TARK). */
+export const SYMBOL = "TѦ";
 export const TOKEN = "TARK";
 /** The node's JSON-RPC endpoint: sees a new block ~8 s before the REST API does (see live.svelte.ts). */
 export const RPC_API = "https://testnet.mainsailhq.com/rpc/api";
