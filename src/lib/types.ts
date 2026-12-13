@@ -38,6 +38,8 @@ export interface Operation {
   assetId?: string;
   /** the lock a time lock or hash lock operation opened */
   lockId?: string;
+  /** who a lock operation is for */
+  lockRecipient?: string;
 }
 
 export interface Transaction {

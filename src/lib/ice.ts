@@ -97,6 +97,7 @@ function mapOp(o: any): Operation {
     decimals: c?.decimals,
     assetId: c?.metadata?.asset_id,
     lockId: o.metadata?.lock_id,
+    lockRecipient: o.metadata?.recipient,
   };
 }
 
@@ -122,6 +123,16 @@ export function mapTx(t: any, blockId: string, height: number | undefined, ts?: 
     const moved = ops.filter((o) => o.assetId === other.assetId && big(o.amount) > 0n && o.address !== sender).reduce((s, o) => s + big(o.amount), 0n);
     asset = { id: other.assetId!, symbol: other.symbol ?? "?", decimals: Number(other.decimals ?? 0), amount: moved.toString() };
     if (!recipients.length) recipients.push(...new Set(ops.filter((o) => o.assetId === other.assetId && big(o.amount) > 0n && o.address !== sender).map((o) => o.address)));
+  }
+  // a lock pays nobody yet: its recipients are in the lock operations (or the body)
+  if (!recipients.length && !isBlock) {
+    const b = m.body ?? {};
+    const named = [
+      ...ops.map((o) => o.lockRecipient),
+      ...((b.entries ?? []) as any[]).map((e) => e?.recipient),
+      m.type_name === "HTLC_LOCK" ? b.recipient : undefined,
+    ].filter((a): a is string => typeof a === "string" && a !== "");
+    recipients.push(...new Set(named));
   }
   return {
     id: String(t.transaction_identifier?.hash ?? ""),
