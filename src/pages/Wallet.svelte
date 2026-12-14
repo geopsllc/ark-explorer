@@ -74,7 +74,7 @@
       return { txs: [] as Transaction[], voters: (body.data as any[]).map(mapWallet) };
     }
     const suffix = tab === "all" ? "" : `/${tab}`;
-    const r = await pagedNewestFirst<any>(`/wallets/${address}/transactions${suffix}`, page, SIZE, totals[tab] ?? 0, signal);
+    const r = await pagedNewestFirst<any>(`/wallets/${address}/transactions${suffix}?fullReceipt=true`, page, SIZE, totals[tab] ?? 0, signal);
     totals[tab] = r.totalCount;
     return { txs: await attachHeights(r.data.map(mapTx), signal), voters: [] as Wallet[] };
   });

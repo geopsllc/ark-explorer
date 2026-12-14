@@ -31,6 +31,9 @@ const SEL = {
   erc20Approve: "095ea7b3",
 };
 
+/** Consensus contract event Unvoted(address voter, address validator), neither argument indexed. */
+const UNVOTED_TOPIC = "0x6572af8bf9a0a86efb88dcc30011626a15c9c4603503aa4466a3f87a1867deef";
+
 /** Mainsail-only kinds, in a typeGroup of their own (see txinfo.ts). */
 export const MS_GROUP = 100;
 export const MS_TYPE = {
@@ -155,8 +158,13 @@ export function mapTx(t: any): Transaction {
   if (!to) {
     set(MS_GROUP, MS_TYPE.contractDeployment);
   } else if (sameAddress(to, CONSENSUS)) {
-    if (sel === SEL.vote) set(1, 3, { votes: ["+" + addr(word(data, 0))] });
-    else if (sel === SEL.unvote) set(1, 3, { votes: ["-"] });
+    // the validator a vote replaces or an unvote removes is only in the receipt's Unvoted logs
+    // (reads ask for fullReceipt=true); without them an unvote stays a bare "-"
+    const unvoted = (t.receipt?.logs ?? [])
+      .filter((g: any) => sameAddress(g.address, CONSENSUS) && String(g.topics?.[0] ?? "").toLowerCase() === UNVOTED_TOPIC)
+      .map((g: any) => "-" + checksum("0x" + String(g.data ?? "").replace(/^0x/, "").slice(64, 128).slice(24)));
+    if (sel === SEL.vote) set(1, 3, { votes: [...unvoted, "+" + addr(word(data, 0))] });
+    else if (sel === SEL.unvote) set(1, 3, { votes: unvoted.length ? unvoted : ["-"] });
     else if (sel === SEL.register || sel === SEL.registerLegacy) set(1, 2);
     else if (sel === SEL.update || sel === SEL.updateLegacy) set(MS_GROUP, MS_TYPE.validatorUpdate);
     else if (sel === SEL.resign) set(1, 7);

@@ -44,7 +44,7 @@
     const rows: Transaction[] = [];
     let complete = false;
     for (let p = 1; rows.length < LOCAL_CAP; p++) {
-      const body = await get(`/transactions?${query}&page=${p}&limit=100&orderBy=timestamp:desc`, "interactive", signal);
+      const body = await get(`/transactions?${query}&fullReceipt=true&page=${p}&limit=100&orderBy=timestamp:desc`, "interactive", signal);
       const data = (body.data as any[]).map(mapTx);
       rows.push(...data);
       if (data.length < 100 || rows.length >= (body.meta?.totalCount ?? 0)) {
@@ -67,7 +67,7 @@
       return attachHeights(hits.slice((page - 1) * SIZE, page * SIZE), signal);
     }
     capped = false;
-    const path = f.query ? `/transactions?${f.query}` : "/transactions";
+    const path = `/transactions?fullReceipt=true${f.query ? "&" + f.query : ""}`;
     const r = await pagedNewestFirst<any>(path, page, SIZE, totals[f.key] ?? 0, signal);
     totals[f.key] = r.totalCount;
     return attachHeights(r.data.map(mapTx), signal);

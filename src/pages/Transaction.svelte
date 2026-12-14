@@ -17,7 +17,7 @@
 
   const l = loader(async (signal) => {
     try {
-      const t = mapTx((await get(`/transactions/${id}`, "interactive", signal)).data);
+      const t = mapTx((await get(`/transactions/${id}?fullReceipt=true`, "interactive", signal)).data);
       await attachHeights([t], signal);
       return { tx: t, pending: false };
     } catch (e) {

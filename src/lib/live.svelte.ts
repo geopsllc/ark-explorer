@@ -111,7 +111,7 @@ async function fetchBlockTxs(b: Block, priority: "live" | "interactive"): Promis
   if (!b.transactions) return [];
   const out: Transaction[] = [];
   for (let page = 1; out.length < b.transactions && page <= 3; page++) {
-    const body = await get(`/blocks/${b.id}/transactions?page=${page}&limit=100`, priority);
+    const body = await get(`/blocks/${b.id}/transactions?fullReceipt=true&page=${page}&limit=100`, priority);
     out.push(...(body.data as any[]).map(mapTx));
     if ((body.data as any[]).length < 100) break;
   }
