@@ -381,7 +381,7 @@
           </table>
         </div>
       {:else}
-        <TxTable txs={list.state.data?.txs ?? []} me={wallet.address} />
+        <TxTable txs={list.state.data?.txs ?? []} me={wallet.address} showBlock={false} />
       {/if}
       {#if (totals[tab] ?? 0) > SIZE}<Pager {page} {pages} onpage={(p) => setQuery({ page: p === 1 ? undefined : p })} />{/if}
     </div>

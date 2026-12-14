@@ -17,8 +17,8 @@
   // Type filters. The indexer's search takes one operation type, so most filters are one search
   // per page, like the unfiltered list (FEE: user transactions, not blocks' reward payouts).
   // Transfers and multipayments are both TRANSFER (a multipayment has several outputs): those
-  // are read newest first, 100 per search (at most LOCAL_CAP rows), and split here. Types with no
-  // use on the testnet yet (claims, refunds, authority and metadata changes) are left out.
+  // are read newest first, 100 per search (at most LOCAL_CAP rows), and split here. Rare types
+  // (multisignatures, burns, locks, claims, authority and metadata changes) are left out.
   const LOCAL_CAP = 1000;
   type Filter = { key: string; label: string; type: string; local?: boolean; match: (t: Transaction) => boolean };
   const outputs = (t: Transaction) => (t.body?.outputs?.length as number | undefined) ?? 0;
@@ -30,13 +30,9 @@
     { key: "votes", label: "Votes", type: "VOTE", match: of("VOTE") },
     { key: "registrations", label: "Registrations", type: "VALIDATOR_REGISTER", match: of("VALIDATOR_REGISTER") },
     { key: "resignations", label: "Resignations", type: "VALIDATOR_RESIGN", match: of("VALIDATOR_RESIGN") },
-    { key: "names", label: "Names", type: "NAME_REGISTER", match: of("NAME_REGISTER") },
-    { key: "shares", label: "Share declarations", type: "SHARE_DECLARE", match: of("SHARE_DECLARE") },
-    { key: "multisig", label: "Multisignatures", type: "MULTISIG_REGISTER", match: of("MULTISIG_REGISTER") },
+    { key: "usernames", label: "Usernames", type: "NAME_REGISTER", match: of("NAME_REGISTER") },
+    { key: "declarations", label: "Declarations", type: "SHARE_DECLARE", match: of("SHARE_DECLARE") },
     { key: "assets", label: "Assets", type: "ASSET_CREATE", match: of("ASSET_CREATE") },
-    { key: "burns", label: "Burns", type: "BURN", match: of("BURN") },
-    { key: "time-locks", label: "Time locks", type: "TIME_LOCK_TRANSFER", match: of("TIME_LOCK_TRANSFER") },
-    { key: "hash-locks", label: "Hash locks", type: "HTLC_LOCK", match: of("HTLC_LOCK") },
     { key: "swaps", label: "Swaps", type: "SWAP", match: of("SWAP") },
   ];
   const filter = $derived(FILTERS.find((f) => f.key === route.query.type) ?? FILTERS[0]);
@@ -139,7 +135,7 @@
     {:else if !rows.length}
       <div class="notice" style="border:0">No transactions of this kind yet.</div>
     {/if}
-    {#if rows.length}<TxTable txs={rows} flashNew={page === 1} />{/if}
+    {#if rows.length}<TxTable txs={rows} flashNew={page === 1} showBlock={false} />{/if}
     {#if total}<Pager {page} {pages} onpage={(p) => setQuery({ page: p === 1 ? undefined : p })} />{/if}
   </div>
 </div>
