@@ -304,17 +304,20 @@ def fetch_first_payouts(c: Client, voter, payer, since, n=10):
 
 
 def count_blocks(c: Client, pk, t_from, t_to):
-    """Blocks forged in (t_from, t_to] (unix seconds)."""
-    d = c.get(f"/blocks?generatorPublicKey={pk}&timestamp.from={t_from - EPOCH + 1}"
+    """Blocks forged in (t_from, t_to] (unix seconds). /delegates/{pk}/blocks: see fee_blocks."""
+    d = c.get(f"/delegates/{pk}/blocks?timestamp.from={t_from - EPOCH + 1}"
               f"&timestamp.to={t_to - EPOCH}&limit=1")
     return d["meta"]["totalCount"]
 
 
 def fee_blocks(c: Client, pk, t_from, t_to):
-    """[(unix ts, fee)] of blocks in (t_from, t_to] that carried fees."""
+    """[(unix ts, fee)] of blocks in (t_from, t_to] that carried fees.
+    /delegates/{pk}/blocks (the generatorPublicKey filter on /blocks is throttled to ~1/min) ignores
+    totalFee.from, so read it highest fee first and stop at the first fee-less block."""
     return [(b["timestamp"]["unix"], int(b["forged"]["fee"]))
-            for b in c.pages(f"/blocks?generatorPublicKey={pk}&timestamp.from={t_from - EPOCH + 1}"
-                             f"&timestamp.to={t_to - EPOCH}&totalFee.from=1", max_pages=20)]
+            for b in c.pages(f"/delegates/{pk}/blocks?timestamp.from={t_from - EPOCH + 1}"
+                             f"&timestamp.to={t_to - EPOCH}&orderBy=totalFee:desc", max_pages=20,
+                             stop=lambda b: int(b["forged"]["fee"]) == 0)]
 
 
 def fetch_forged(c: Client, pk, reward, boundaries):
