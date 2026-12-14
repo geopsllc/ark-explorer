@@ -55,12 +55,12 @@ export const delegateByPk = (pk: string | undefined | null) => (pk ? byPk.get(pk
 export const delegateByAddress = delegateByPk;
 export const delegateByName = (n: string) => byName.get(n.toLowerCase());
 /**
- * Display name for an address: the validator's name, else a known wallet's, else the name the
- * account registered (usernames.svelte.ts). Reads `dir.version` so templates re-render.
+ * Display name for an address: the validator's name, else the name the account registered
+ * (usernames.svelte.ts), else a known wallet's label. Reads `dir.version` so templates re-render.
  */
 export function nameOf(address: string | undefined | null): string | undefined {
   void dir.version;
-  return delegateByPk(address)?.username ?? knownWallet(address)?.name ?? usernameOf(address);
+  return delegateByPk(address)?.username ?? usernameOf(address) ?? knownWallet(address)?.name;
 }
 
 const dirKey = () => `${STORE}:validators`;
