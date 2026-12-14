@@ -3,7 +3,6 @@
   import Pager from "../components/Pager.svelte";
   import TxTable from "../components/TxTable.svelte";
   import { pagedNewestFirst } from "../lib/api";
-  import { attachHeights } from "../lib/heights.svelte";
   import { live, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { route, setQuery } from "../lib/router.svelte";
@@ -14,7 +13,8 @@
   const page = $derived(Math.max(1, parseInt(route.query.page ?? "1", 10) || 1));
 
   // Type filters: the API filters by typeGroup/type itself (one request per page, like the
-  // unfiltered list). Types with no transactions on mainnet (HTLC) are left out.
+  // unfiltered list). Rare types (second signatures, multisignatures, IPFS, HTLC) are left out.
+  // No block column: heights need /blocks?id= list queries, which api.ark.io throttles.
   type Filter = { key: string; label: string; type?: number };
   const FILTERS: Filter[] = [
     { key: "all", label: "All" },
@@ -23,9 +23,6 @@
     { key: "votes", label: "Votes", type: 3 },
     { key: "registrations", label: "Registrations", type: 2 },
     { key: "resignations", label: "Resignations", type: 7 },
-    { key: "second-signatures", label: "Second signatures", type: 1 },
-    { key: "multisignatures", label: "Multisignatures", type: 4 },
-    { key: "ipfs", label: "IPFS", type: 5 },
   ];
   const filter = $derived(FILTERS.find((f) => f.key === route.query.type) ?? FILTERS[0]);
   const matches = (f: Filter, t: Transaction) => f.type === undefined || (t.typeGroup === 1 && t.type === f.type);
@@ -38,7 +35,7 @@
     const path = f.type === undefined ? "/transactions" : `/transactions?typeGroup=1&type=${f.type}`;
     const r = await pagedNewestFirst<Transaction>(path, page, SIZE, totals[f.key] ?? 0, signal);
     totals[f.key] = r.totalCount;
-    return attachHeights(r.data, signal);
+    return r.data;
   });
   onDestroy(() => l.destroy());
   $effect(() => {
@@ -89,7 +86,7 @@
     {:else if !rows.length}
       <div class="notice" style="border:0">No transactions of this kind yet.</div>
     {/if}
-    {#if rows.length}<TxTable txs={rows} flashNew={page === 1} />{/if}
+    {#if rows.length}<TxTable txs={rows} flashNew={page === 1} showBlock={false} />{/if}
     {#if total}<Pager {page} {pages} onpage={(p) => setQuery({ page: p === 1 ? undefined : p })} />{/if}
   </div>
 </div>

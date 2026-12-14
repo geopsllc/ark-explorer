@@ -8,7 +8,6 @@
   import Pager from "../components/Pager.svelte";
   import TxTable from "../components/TxTable.svelte";
   import { ApiError, get, pagedNewestFirst } from "../lib/api";
-  import { attachHeights } from "../lib/heights.svelte";
   import { chain } from "../lib/chain";
   import { live, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
@@ -66,7 +65,7 @@
     const suffix = tab === "all" ? "" : `/${tab}`;
     const r = await pagedNewestFirst<Transaction>(`/wallets/${address}/transactions${suffix}`, page, SIZE, totals[tab] ?? 0, signal);
     totals[tab] = r.totalCount;
-    return { txs: await attachHeights(r.data, signal), voters: [] as Wallet[] };
+    return { txs: r.data, voters: [] as Wallet[] }; // no block column: heights need throttled list queries
   });
   $effect(() => {
     void tab;
@@ -259,7 +258,7 @@
           </table>
         </div>
       {:else}
-        <TxTable txs={list.state.data?.txs ?? []} me={wallet.address} />
+        <TxTable txs={list.state.data?.txs ?? []} me={wallet.address} showBlock={false} />
       {/if}
       {#if (totals[tab] ?? 0) > SIZE}<Pager {page} {pages} onpage={(p) => setQuery({ page: p === 1 ? undefined : p })} />{/if}
     </div>
