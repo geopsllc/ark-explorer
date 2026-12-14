@@ -8,10 +8,7 @@ export function txTypeName(t: Pick<Transaction, "type" | "typeGroup" | "asset">)
       case 0: return "Transfer";
       case 1: return "Second signature";
       case 2: return "Validator registration";
-      case 3: {
-        const v: string[] = t.asset?.votes ?? [];
-        return v[0]?.startsWith("-") ? "Unvote" : "Vote";
-      }
+      case 3: return "Vote"; // the -name / +name after it says whether it votes or unvotes
       case 4: return "Multisignature";
       case 5: return "IPFS";
       case 6: return "Multipayment";
