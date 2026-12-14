@@ -313,6 +313,13 @@ tr.dim td {
 .seg .count {
   margin-left: 0.35em;
 }
+/* a switch with many options (transaction type filters) wraps instead of scrolling out of view */
+.seg.wrap {
+  display: flex;
+  flex-wrap: wrap;
+  overflow: visible;
+  width: fit-content;
+}
 .seg button.on {
   background: var(--card-hover);
   color: var(--text);

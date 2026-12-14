@@ -8,7 +8,7 @@
   import Pager from "../components/Pager.svelte";
   import TxTable from "../components/TxTable.svelte";
   import { ApiError, get, pagedNewestFirst } from "../lib/api";
-  import { attachHeights } from "../lib/heights";
+  import { attachHeights } from "../lib/heights.svelte";
   import { chain } from "../lib/chain";
   import { live, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";

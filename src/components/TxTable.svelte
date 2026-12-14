@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { heightOf } from "../lib/heights.svelte";
   import Sym from "./Sym.svelte";
   import Addr from "./Addr.svelte";
   import { live } from "../lib/live.svelte";
@@ -33,7 +34,7 @@
       {#each txs as t (t.id)}
         {@const rec = recipients(t)}
         {@const amt = me ? txAmountFor(t, me) : txAmount(t)}
-        <tr class:flash={flashNew && t.height === live.tip?.height}>
+        <tr class:flash={flashNew && heightOf(t) === live.tip?.height}>
           <td class="nowrap"><a class="mono" href="#/transaction/{t.id}" title={t.id}><span class="id-long">{shortAddress(t.id, 6)}</span><span class="id-short">{shortAddress(t.id, 4)}</span></a><span class="t-typeinline faint"> · {txTypeName(t)}</span></td>
           <td class="muted t-age">{#if t.timestamp}<span class="wide-only">{ago(t.timestamp.unix, live.now)}</span><span class="narrow-only">{agoShort(t.timestamp.unix, live.now)}</span>{:else}<span class="faint">–</span>{/if}</td>
           <td class="t-type">
@@ -57,7 +58,7 @@
           </td>
           <td class="right muted t-fee">{arkCompact(t.fee)}<Sym /></td>
           {#if showBlock}
-            <td class="right t-block">{#if t.height}<a href="#/block/{t.height}">{formatInt(t.height)}</a>{:else}<a href="#/block/{t.blockId}">view</a>{/if}</td>
+            <td class="right t-block">{#if heightOf(t)}<a href="#/block/{heightOf(t)}">{formatInt(heightOf(t)!)}</a>{:else}<a href="#/block/{t.blockId}">view</a>{/if}</td>
           {/if}
         </tr>
       {:else}

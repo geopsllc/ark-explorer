@@ -4,7 +4,7 @@
   import Amount from "../components/Amount.svelte";
   import Copy from "../components/Copy.svelte";
   import { ApiError, get } from "../lib/api";
-  import { attachHeights } from "../lib/heights";
+  import { attachHeights } from "../lib/heights.svelte";
   import { live, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { delegateByPk } from "../lib/delegates.svelte";
