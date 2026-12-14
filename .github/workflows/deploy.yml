@@ -72,8 +72,9 @@ jobs:
               mv "$RUNNER_TEMP/live.json" public/shares.json && echo "Reusing $live"
           }
           if [ "$FRESH" != "true" ] && reuse; then exit 0; fi
-          if python3 tools/ark-share/analyzer.py --page public/shares.json > /dev/null; then exit 0; fi
-          echo "::warning::Share crawl failed; keeping the live shares.json"
+          # capped below the step timeout, so a slow API falls back to the live file instead of failing the deploy
+          if timeout 12m python3 tools/ark-share/analyzer.py --page public/shares.json > /dev/null; then exit 0; fi
+          echo "::warning::Share crawl failed or ran past 12m; keeping the live shares.json"
           reuse || { rm -f public/shares.json; echo "::warning::No shares.json in this deploy"; }
       - run: npm run check
       - run: npm run build
