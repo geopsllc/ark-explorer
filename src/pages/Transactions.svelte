@@ -3,7 +3,6 @@
   import Pager from "../components/Pager.svelte";
   import TxTable from "../components/TxTable.svelte";
   import { get, pagedNewestFirst } from "../lib/api";
-  import { attachHeights } from "../lib/heights";
   import { live, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { route, setQuery } from "../lib/router.svelte";
@@ -64,13 +63,13 @@
       const hits = rows.filter(f.match);
       totals[f.key] = hits.length;
       capped = !complete;
-      return attachHeights(hits.slice((page - 1) * SIZE, page * SIZE), signal);
+      return hits.slice((page - 1) * SIZE, page * SIZE);
     }
     capped = false;
     const path = `/transactions?fullReceipt=true${f.query ? "&" + f.query : ""}`;
     const r = await pagedNewestFirst<any>(path, page, SIZE, totals[f.key] ?? 0, signal);
     totals[f.key] = r.totalCount;
-    return attachHeights(r.data.map(mapTx), signal);
+    return r.data.map(mapTx); // no block column (like the other explorers), so no height lookups
   });
   onDestroy(() => l.destroy());
   $effect(() => {
@@ -130,7 +129,7 @@
     {:else if !rows.length}
       <div class="notice" style="border:0">No transactions of this kind yet.</div>
     {/if}
-    {#if rows.length}<TxTable txs={rows} flashNew={page === 1} />{/if}
+    {#if rows.length}<TxTable txs={rows} flashNew={page === 1} showBlock={false} />{/if}
     {#if total}<Pager {page} {pages} onpage={(p) => setQuery({ page: p === 1 ? undefined : p })} />{/if}
   </div>
 </div>
