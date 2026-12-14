@@ -251,7 +251,7 @@ export function startDirectory() {
 /**
  * Votes cast during a round count from the next one (totals are taken at each round's start), so
  * the snapshot shows them only then. Each vote seen live is applied at once as an estimate of the
- * next round's totals and vote ranks: a vote's weight is the voter's liquid balance split by its
+ * next round's totals, vote ranks and seat arrangement: a vote's weight is the voter's liquid balance split by its
  * basis points, so the change per validator is balance × (new − old basis points) / 10,000, from
  * the voter's balance now and its vote before this one (2 requests per vote). Balance changes of
  * other voters are not followed. The next snapshot replaces the estimate; votes of the current
@@ -283,10 +283,12 @@ async function applyVote(t: Transaction) {
   for (const v of (prevRow?.transaction?.metadata?.body?.votes ?? []) as any[]) before.set(String(v.validator), Number(v.basis_points ?? 0));
   const after = new Map(txVotes(t).map((v) => [v.validator, v.basisPoints]));
   const delta: VoteDelta = { height, id: t.id, weight: new Map(), voters: new Map() };
+  // the old weights were taken before this vote's fee left the balance
+  const oldBalance = balance + BigInt(t.fee || "0");
   for (const name of new Set([...before.keys(), ...after.keys()])) {
     const b = before.get(name) ?? 0;
     const a = after.get(name) ?? 0;
-    const w = (balance * BigInt(a)) / 10000n - (balance * BigInt(b)) / 10000n;
+    const w = (balance * BigInt(a)) / 10000n - (oldBalance * BigInt(b)) / 10000n;
     if (w !== 0n) delta.weight.set(name, w);
     if (!b !== !a) delta.voters.set(name, a ? 1 : -1);
   }
@@ -329,6 +331,14 @@ function applyDeltas(list: VoteDelta[]) {
       return x > 0n ? 1 : x < 0n ? -1 : (a.voteRank || 1e9) - (b.voteRank || 1e9);
     });
   ranked.forEach((d, i) => (d.voteRank = i + 1));
+  // the seats are arranged by votes too (who holds a seat changes only at an election check)
+  dir.list
+    .filter((d) => d.seated && d.rank > 0)
+    .sort((a, b) => {
+      const x = BigInt(b.votes) - BigInt(a.votes);
+      return x > 0n ? 1 : x < 0n ? -1 : a.rank - b.rank;
+    })
+    .forEach((d, i) => (d.rank = i + 1));
   dir.list = sortList([...dir.list]);
   index();
   dir.version++;
