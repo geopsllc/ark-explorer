@@ -33,7 +33,8 @@ import { firstLoad, live, nowMs, onNewBlocks } from "./live.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
 import { mapSnapshotValidator, mapSummary } from "./ice";
-import type { Delegate } from "./types";
+import type { Delegate, Transaction } from "./types";
+import { txVotes } from "./txinfo";
 
 const DIRECTORY_TTL = 30 * 60_000;
 
@@ -128,8 +129,44 @@ async function loadAll(priority: "interactive" | "background") {
   dir.loaded = true;
   dir.complete = true;
   stale = live.blocks.some((b) => b.height > snapshotHeight && b.transactions > 0);
+  const behind = snapshotBehind(rows);
   applySeats(true);
+  reapplyVotes();
   persist();
+  if (behind) retryBehind();
+  else behindTries = 0;
+}
+
+/**
+ * Vote totals are the round's (taken at its start), and right after a round starts the indexer
+ * can still serve the round before. The round's seats (/round/validators, read every round anyway)
+ * carry the new totals: if the snapshot disagrees with them it is behind, and is read again
+ * shortly (a few times at most), so a vote shows from the round it counts in.
+ */
+function snapshotBehind(rows: Delegate[]): boolean {
+  const r = live.round ? cachedRound(live.round.number) : undefined;
+  if (!r?.confirmed) return false;
+  const votes = new Map(rows.map((d) => [d.address.toLowerCase(), d.votes]));
+  return r.seats.some((s) => {
+    const v = votes.get(s.address.toLowerCase());
+    return v !== undefined && v !== s.votes;
+  });
+}
+let behindTries = 0;
+function retryBehind() {
+  if (behindTries >= 6) {
+    behindTries = 0;
+    stale = true; // the next round start tries again
+    return;
+  }
+  behindTries++;
+  setTimeout(() => {
+    if (reloading) return;
+    reloading = true;
+    loadAll("background")
+      .catch(() => (stale = true))
+      .finally(() => (reloading = false));
+  }, 10_000);
 }
 
 /** Each validator's newest block among the live window. */
@@ -186,8 +223,9 @@ export function startDirectory() {
   }, DIRECTORY_TTL);
 
   let lookedUp = false;
-  onNewBlocks((blocks) => {
+  onNewBlocks((blocks, txs) => {
     if (blocks.some((b) => b.height > snapshotHeight && b.transactions > 0)) stale = true;
+    for (const t of txs) if (t.typeName === "VOTE" && t.sender) void applyVote(t).catch(() => {});
     for (const b of blocks) {
       const d = byPk.get(b.generator.address.toLowerCase());
       if (d && (!d.blocks.last || d.blocks.last.height < b.height)) {
@@ -208,6 +246,92 @@ export function startDirectory() {
       setTimeout(lookUpLastBlocks, 3000);
     }
   });
+}
+
+/**
+ * Votes cast during a round count from the next one (totals are taken at each round's start), so
+ * the snapshot shows them only then. Each vote seen live is applied at once as an estimate of the
+ * next round's totals and vote ranks: a vote's weight is the voter's liquid balance split by its
+ * basis points, so the change per validator is balance × (new − old basis points) / 10,000, from
+ * the voter's balance now and its vote before this one (2 requests per vote). Balance changes of
+ * other voters are not followed. The next snapshot replaces the estimate; votes of the current
+ * round are applied on top of it again.
+ */
+interface VoteDelta {
+  height: number;
+  id: string;
+  /** validator name → change in base units */
+  weight: Map<string, bigint>;
+  /** validator name → +1 new voter, −1 voter gone */
+  voters: Map<string, number>;
+}
+const voteDeltas: VoteDelta[] = [];
+
+async function applyVote(t: Transaction) {
+  if (voteDeltas.some((v) => v.id === t.id)) return;
+  const [hist, bal] = await Promise.all([
+    indexer("/search/transactions", { sender: t.sender, type: "VOTE", limit: 5 }, "background"),
+    relay("/account/balance", { account_identifier: { address: t.sender } }, "background"),
+  ]);
+  const balance = BigInt(((bal.balances ?? []) as any[]).find((b) => !b.currency?.metadata?.asset_id || /^0+$/.test(b.currency.metadata.asset_id))?.value ?? "0");
+  const height = t.height ?? live.tip?.height ?? 0;
+  // the vote before this one (the indexer may not list this one yet)
+  const prevRow = ((hist.transactions ?? []) as any[]).find(
+    (e) => e.transaction?.transaction_identifier?.hash !== t.id && Number(e.block_identifier?.index ?? 0) <= height,
+  );
+  const before = new Map<string, number>();
+  for (const v of (prevRow?.transaction?.metadata?.body?.votes ?? []) as any[]) before.set(String(v.validator), Number(v.basis_points ?? 0));
+  const after = new Map(txVotes(t).map((v) => [v.validator, v.basisPoints]));
+  const delta: VoteDelta = { height, id: t.id, weight: new Map(), voters: new Map() };
+  for (const name of new Set([...before.keys(), ...after.keys()])) {
+    const b = before.get(name) ?? 0;
+    const a = after.get(name) ?? 0;
+    const w = (balance * BigInt(a)) / 10000n - (balance * BigInt(b)) / 10000n;
+    if (w !== 0n) delta.weight.set(name, w);
+    if (!b !== !a) delta.voters.set(name, a ? 1 : -1);
+  }
+  if (voteDeltas.some((v) => v.id === t.id)) return;
+  voteDeltas.push(delta);
+  applyDeltas([delta]);
+}
+
+/** After a snapshot: the votes of the current round again (older ones are in it). */
+function reapplyVotes() {
+  const first = (live.round ? cachedRound(live.round.number)?.firstHeight : 0) || snapshotHeight + 1;
+  for (let i = voteDeltas.length - 1; i >= 0; i--) if (voteDeltas[i].height < first) voteDeltas.splice(i, 1);
+  if (voteDeltas.length) applyDeltas(voteDeltas);
+}
+
+function applyDeltas(list: VoteDelta[]) {
+  let changed = false;
+  for (const delta of list) {
+    for (const [name, w] of delta.weight) {
+      const d = byName.get(name.toLowerCase());
+      if (!d) continue;
+      const v = BigInt(d.votes) + w;
+      d.votes = (v < 0n ? 0n : v).toString();
+      changed = true;
+    }
+    for (const [name, n] of delta.voters) {
+      const d = byName.get(name.toLowerCase());
+      if (d && typeof d.voters === "number") {
+        d.voters = Math.max(0, d.voters + n);
+        changed = true;
+      }
+    }
+  }
+  if (!changed) return;
+  // vote ranks by the new totals (ties keep their order)
+  const ranked = dir.list
+    .filter((d) => !d.isResigned)
+    .sort((a, b) => {
+      const x = BigInt(b.votes) - BigInt(a.votes);
+      return x > 0n ? 1 : x < 0n ? -1 : (a.voteRank || 1e9) - (b.voteRank || 1e9);
+    });
+  ranked.forEach((d, i) => (d.voteRank = i + 1));
+  dir.list = sortList([...dir.list]);
+  index();
+  dir.version++;
 }
 
 /**
