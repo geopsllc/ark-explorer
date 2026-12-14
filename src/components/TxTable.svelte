@@ -45,7 +45,7 @@
             {#if t.typeName === "VOTE"}
               {@const v = txVotes(t)}
               {#if v.length}<span class="vote green" title={v.map((x) => `${x.validator} ${x.basisPoints / 100}%`).join(", ")}>{v.length} validators</span>{/if}
-            {/if}{#if t.asset}<span class="vote" title={t.asset.id}>{t.asset.symbol}</span>{/if}</span>
+            {/if}{#if t.asset}<span class="vote green" title={t.asset.id}>{t.asset.symbol}</span>{/if}</span>
           </td>
           <td class="t-from"><span class="trunc" style="--trunc:150px">
             {#if isClaim(t)}
@@ -132,6 +132,5 @@
 
   .vote {
     margin-left: 6px;
-    font-size: 12px;
   }
 </style>
