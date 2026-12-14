@@ -38,6 +38,9 @@ export function txTypeName(t: Pick<Transaction, "typeName" | "body">): string {
   if (t.typeName === "TRANSFER" && (t.body?.outputs?.length ?? 0) > 1) return "Multipayment";
   if (t.typeName === "VOTE" && !(t.body?.votes?.length ?? t.body?.entries?.length ?? 1)) return "Unvote";
   if (t.typeName === "SHARE_DECLARE" && t.body?.share_basis_points !== undefined) return declaredShare(t.body);
+  // the name is in the body: no lookup needed
+  if (t.typeName === "NAME_REGISTER" && t.body?.name) return `Username ${t.body.name}`;
+  if (t.typeName === "NAME_CLAIM" && t.body?.name) return `Username claim ${t.body.name}`;
   return NAMES[t.typeName] ?? t.typeName.toLowerCase().replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 }
 
