@@ -9,7 +9,7 @@
   import { loader } from "../lib/loader.svelte";
   import { delegateByName } from "../lib/delegates.svelte";
   import { ago, formatDate, formatInt } from "../lib/format";
-  import { txMove, txTypeName, txVotes } from "../lib/txinfo";
+  import { txMove, txTypeDetail, txTypeName, txVotes } from "../lib/txinfo";
   import SeedbedRows, { SEEDBED_KINDS } from "../components/SeedbedRows.svelte";
   import { loadAssets, unitsText } from "../lib/assets.svelte";
   import { mapTx } from "../lib/ice";
@@ -70,7 +70,7 @@
 <div class="page">
   <div class="page-head">
     <div>
-      <h1>{t ? txTypeName(t) : "Transaction"}</h1>
+      <h1>{t ? txTypeName(t) : "Transaction"}{#if t && txTypeDetail(t)} <span class="green">{txTypeDetail(t)}</span>{/if}</h1>
       {#if t}<p>{pending ? "Waiting for a block" : t.timestamp ? `Confirmed ${ago(t.timestamp.unix, live.now)}` : "Confirmed"}</p>{/if}
     </div>
     {#if t}
@@ -97,7 +97,7 @@
           {/if}
         {/if}
         <div class="k">Type</div>
-        <div>{txTypeName(t)}</div>
+        <div>{txTypeName(t)}{#if txTypeDetail(t)} <span class="green">{txTypeDetail(t)}</span>{/if}</div>
         {#if isClaim(t)}
           {@const src = claimSources(t)}
           <div class="k">From</div>

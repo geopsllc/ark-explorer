@@ -3,7 +3,7 @@
   import Addr from "./Addr.svelte";
   import { live } from "../lib/live.svelte";
   import { ago, agoShort, arkCompact, formatInt, shortAddress } from "../lib/format";
-  import { txMove, txTypeName, txVotes } from "../lib/txinfo";
+  import { txMove, txTypeDetail, txTypeName, txVotes } from "../lib/txinfo";
   import { unitsText } from "../lib/assets.svelte";
   import type { Transaction } from "../lib/types";
   import { claimSources, isClaim } from "../lib/lockcache.svelte";
@@ -38,10 +38,10 @@
         {@const mv = txMove(t, me)}
         {@const amt = mv.amount}
         <tr class:flash={flashNew && t.height === live.tip?.height}>
-          <td class="nowrap"><a class="mono" href="#/transaction/{t.id}" title={t.id}><span class="id-long">{shortAddress(t.id, 6)}</span><span class="id-short">{shortAddress(t.id, 4)}</span></a><span class="t-typeinline faint"> · {txTypeName(t)}</span></td>
+          <td class="nowrap"><a class="mono" href="#/transaction/{t.id}" title={t.id}><span class="id-long">{shortAddress(t.id, 6)}</span><span class="id-short">{shortAddress(t.id, 4)}</span></a><span class="t-typeinline faint"> · {txTypeName(t)}{#if txTypeDetail(t)} <span class="green">{txTypeDetail(t)}</span>{/if}</span></td>
           <td class="muted t-age">{#if t.timestamp}<span class="wide-only">{ago(t.timestamp.unix, live.now)}</span><span class="narrow-only">{agoShort(t.timestamp.unix, live.now)}</span>{:else}<span class="faint">–</span>{/if}</td>
           <td class="t-type">
-            <span class="trunc" style="--trunc:230px">{txTypeName(t)}
+            <span class="trunc" style="--trunc:230px">{txTypeName(t)}{#if txTypeDetail(t)}<span class="vote green">{txTypeDetail(t)}</span>{/if}
             {#if t.typeName === "VOTE"}
               {@const v = txVotes(t)}
               {#if v.length}<span class="vote green" title={v.map((x) => `${x.validator} ${x.basisPoints / 100}%`).join(", ")}>{v.length} validators</span>{/if}

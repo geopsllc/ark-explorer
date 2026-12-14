@@ -37,10 +37,10 @@ const NAMES: Record<string, string> = {
 export function txTypeName(t: Pick<Transaction, "typeName" | "body">): string {
   if (t.typeName === "TRANSFER" && (t.body?.outputs?.length ?? 0) > 1) return "Multipayment";
   if (t.typeName === "VOTE" && !(t.body?.votes?.length ?? t.body?.entries?.length ?? 1)) return "Unvote";
-  if (t.typeName === "SHARE_DECLARE" && t.body?.share_basis_points !== undefined) return declaredShare(t.body);
-  // the name is in the body: no lookup needed
-  if (t.typeName === "NAME_REGISTER" && t.body?.name) return `Username ${t.body.name}`;
-  if (t.typeName === "NAME_CLAIM" && t.body?.name) return `Username claim ${t.body.name}`;
+  // what these declare or register follows in green (txTypeDetail)
+  if (t.typeName === "SHARE_DECLARE" && t.body?.share_basis_points !== undefined) return "Declared:";
+  if (t.typeName === "NAME_REGISTER" && t.body?.name) return "Username:";
+  if (t.typeName === "NAME_CLAIM" && t.body?.name) return "Username claim:";
   return NAMES[t.typeName] ?? t.typeName.toLowerCase().replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 }
 
@@ -117,10 +117,18 @@ export function inBlock(txs: Transaction[], block: Block): Transaction[] {
   return txs;
 }
 
-/** A sharing declaration as what it declares: "Declared 95% daily", "Declared 34.5% weekly". */
-function declaredShare(b: { share_basis_points: number; interval_days?: number }): string {
-  const pct = Number(b.share_basis_points) / 100;
-  const days = Number(b.interval_days ?? 0);
-  const every = days === 1 ? "daily" : days === 7 ? "weekly" : days > 0 ? `every ${days} days` : "";
-  return `Declared ${pct.toLocaleString("en-US", { maximumFractionDigits: 2 })}%${every ? " " + every : ""}`;
+/**
+ * What a declaration or name registration says, shown after its type name: "95% daily",
+ * "34.5% weekly", "demosnow" (from the body, no lookup).
+ */
+export function txTypeDetail(t: Pick<Transaction, "typeName" | "body">): string {
+  const b = t.body ?? {};
+  if (t.typeName === "SHARE_DECLARE" && b.share_basis_points !== undefined) {
+    const pct = (Number(b.share_basis_points) / 100).toLocaleString("en-US", { maximumFractionDigits: 2 });
+    const days = Number(b.interval_days ?? 0);
+    const every = days === 1 ? "daily" : days === 7 ? "weekly" : days > 0 ? `every ${days} days` : "";
+    return `${pct}%${every ? " " + every : ""}`;
+  }
+  if ((t.typeName === "NAME_REGISTER" || t.typeName === "NAME_CLAIM") && b.name) return String(b.name);
+  return "";
 }
