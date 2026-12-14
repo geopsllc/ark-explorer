@@ -30,6 +30,7 @@ import { MISSED_WINDOW_HOURS, STORE } from "./site";
 import { cachedRound, chain, nextCheckRound, refreshElection, roundFirstSlot, roundOfSlot, slotOf, type RoundOrder } from "./chain";
 import { healthFromStreak, slotStatus } from "./roundview";
 import { firstLoad, live, nowMs, onNewBlocks } from "./live.svelte";
+import { startUsernames, usernameOf } from "./usernames.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
 import { mapSnapshotValidator, mapSummary } from "./ice";
@@ -53,10 +54,13 @@ const byName = new Map<string, Delegate>();
 export const delegateByPk = (pk: string | undefined | null) => (pk ? byPk.get(pk.toLowerCase()) : undefined);
 export const delegateByAddress = delegateByPk;
 export const delegateByName = (n: string) => byName.get(n.toLowerCase());
-/** Display name for an address: the validator's name, else a known wallet's. Reads `dir.version` so templates re-render. */
+/**
+ * Display name for an address: the validator's name, else a known wallet's, else the name the
+ * account registered (usernames.svelte.ts). Reads `dir.version` so templates re-render.
+ */
 export function nameOf(address: string | undefined | null): string | undefined {
   void dir.version;
-  return delegateByPk(address)?.username ?? knownWallet(address)?.name;
+  return delegateByPk(address)?.username ?? knownWallet(address)?.name ?? usernameOf(address);
 }
 
 const dirKey = () => `${STORE}:validators`;
@@ -206,6 +210,7 @@ async function lookUpLastBlocks() {
 
 /** Start the directory: cached copy first (instant), then the API. */
 export function startDirectory() {
+  startUsernames();
   const cached = load<{ at: number; height?: number; complete: boolean; list: Delegate[] }>(dirKey());
   if (cached?.list?.length) {
     snapshotHeight = cached.height ?? 0;
