@@ -5,14 +5,17 @@
  * visible 0.8-1.8 s after its slot starts, so the poller sleeps until the next slot + 0.7 s and
  * then checks at +1.2, +1.7, +2.3, +3, +4, +5.5, +7 s until the block shows up. Normally that is
  * 2-3 requests per 8 s block (~20/min) and a block is on screen ~1-2 s after it is forged.
- * Each poll is a single height-range query (/blocks?height.from=<tip+1>, ~0.2 s) that returns the
- * new blocks themselves, so there is no "check tip, then fetch block" round trip.
+ * Each poll is one `/blocks/last` (not covered by api.ark.io's polling limiter, unlike the
+ * `/blocks?height.from=` list query it replaced: see src/lib/api.ts); blocks skipped between two
+ * polls are read by height. The initial window takes one list query when the list lane is open,
+ * else the newest RESYNC_QUICK blocks by height now and the rest once the lane opens.
  *
  * Only one visible tab per browser polls (leader election over localStorage); it shares what it
  * gets with the other tabs over BroadcastChannel, so extra tabs cost no requests. Hidden tabs
  * stop polling and catch up when they become visible again.
  */
-import { ApiError, get, RateLimitError } from "./api";
+import { ApiError, get, ListLimitError, listWait, RateLimitError } from "./api";
+import { blockAt, blocksRange, lastBlock } from "./blocks";
 import { STORE } from "./site";
 import { chain, roundOf, roundOrder, roundStart, slotAt, slotOf, slotStartMs } from "./chain";
 import { load, remove, save } from "./storage";
@@ -35,6 +38,10 @@ export interface RoundInfo {
 
 const KEEP_BLOCKS = 100;
 const KEEP_TXS = 100;
+/** Skipped blocks read one by one in a poll; a longer gap reloads the window. */
+const CATCH_UP_SINGLES = 20;
+/** Blocks read one by one on a resync while the list lane is busy (the rest follow later). */
+const RESYNC_QUICK = 10;
 const POLL_OFFSETS = [700, 1200, 1700, 2300, 3000, 4000, 5500, 7000];
 const STALLED_OFFSETS = [1000, 3000, 6000];
 
@@ -153,11 +160,12 @@ async function syncRound(): Promise<void> {
     try {
       const start = roundStart(next);
       const order = await roundOrder(next, "interactive");
-      // blocks from the previous round's last block up to the tip (at most 52)
+      // blocks from the previous round's last block up to the tip (at most 52); a resync may
+      // still be filling the window in, so wait for that before asking for anything
+      if (backfilling) await backfilling;
       let blocks = live.blocks.filter((b) => b.height >= start - 1);
       if (!blocks.some((b) => b.height === start - 1) && start > 1) {
-        const body = await get(`/blocks?height.from=${start - 1}&height.to=${tip.height}&orderBy=height:asc&limit=100`, "interactive");
-        blocks = body.data as Block[];
+        blocks = await blocksRange(start - 1, tip.height, "interactive", undefined, live.blocks);
       }
       const prev = blocks.find((b) => b.height === start - 1);
       const firstSlot = prev ? slotOf(prev.timestamp.epoch) + 1 : slotOf(tip.timestamp.epoch) + 1;
@@ -185,7 +193,22 @@ async function resync(priority: "interactive" | "live" = "interactive") {
     live.supply = BigInt(body.data.supply);
     live.supplyHeight = h;
   }
-  const blocks = (await get(`/blocks?height.from=${Math.max(1, h - KEEP_BLOCKS + 1)}&height.to=${h}&orderBy=height:asc&limit=100`, priority)).data as Block[];
+  const lo = Math.max(1, h - KEEP_BLOCKS + 1);
+  let blocks: Block[] | null = null;
+  if (listWait() === 0) {
+    // one list query, without waiting or retrying: another app on this IP may have used the lane
+    blocks = await blocksRange(lo, h, "live").catch((e) => {
+      if (e instanceof ListLimitError) return null;
+      throw e;
+    });
+  }
+  if (!blocks) {
+    // the list lane is busy (another tab, or a reload right after one): the newest blocks now,
+    // the rest of the window as soon as the lane opens
+    const quick = Math.max(lo, h - RESYNC_QUICK + 1);
+    blocks = await blocksRange(quick, h, priority);
+    if (quick > lo) startBackfill(lo, quick - 1);
+  }
   live.tip = null;
   live.blocks = [];
   live.round = null;
@@ -194,6 +217,37 @@ async function resync(priority: "interactive" | "live" = "interactive") {
   const withTxs = live.blocks.filter((b) => b.transactions > 0).slice(0, 4);
   const txs = (await Promise.all(withTxs.map((b) => fetchBlockTxs(b, priority).catch(() => [])))).flat();
   if (txs.length) live.txs = txs.sort((a, b) => (b.height ?? 0) - (a.height ?? 0)).slice(0, KEEP_TXS);
+}
+
+/** Older blocks of the window, read after a quick resync; merged in below the newest. */
+let backfilling: Promise<void> | null = null;
+function startBackfill(from: number, to: number) {
+  const run: Promise<void> = blocksRange(from, to, "background", undefined, live.blocks)
+    .then(mergeOlder)
+    .catch(() => {
+      /* the window just stays shorter; the next resync tries again */
+    })
+    .finally(() => {
+      if (backfilling === run) backfilling = null;
+    });
+  backfilling = run;
+}
+
+function mergeOlder(older: Block[]) {
+  const have = new Set(live.blocks.map((b) => b.height));
+  const add = older.filter((b) => !have.has(b.height) && b.height < (live.tip?.height ?? 0));
+  if (!add.length) return;
+  live.blocks = [...live.blocks, ...add].sort((a, b) => b.height - a.height).slice(0, KEEP_BLOCKS);
+  const r = live.round;
+  if (r) {
+    for (const b of add) {
+      const slot = slotOf(b.timestamp.epoch);
+      if (roundOf(b.height) === r.number && !r.forged[slot]) {
+        r.forged[slot] = { height: b.height, id: b.id, publicKey: b.generator.publicKey };
+        r.count++;
+      }
+    }
+  }
 }
 
 // ---------- leader election (one polling tab per browser) ----------
@@ -245,9 +299,20 @@ async function poll(leader = true) {
   const from = tip.height + 1;
   const sent = Date.now();
   if (leader) lastPoll = nowMs();
-  const body = await get(`/blocks?height.from=${from}&orderBy=height:asc&limit=100`, "live");
-  const blocks = body.data as Block[];
+  const last = await lastBlock("live");
   failures = 0;
+  let blocks: Block[] = last.height >= from ? [last] : [];
+  if (last.height > from) {
+    // blocks forged since the last poll that are not the newest: read them by height
+    if (last.height - from > CATCH_UP_SINGLES) {
+      await resync(leader ? "live" : "interactive");
+      return false;
+    }
+    const between = await Promise.all(
+      Array.from({ length: last.height - from }, (_, i) => blockAt(from + i, "live")),
+    );
+    blocks = [...between.filter((b): b is Block => !!b), last];
+  }
   if (!blocks.length) {
     lastEmpty = { height: from, at: sent };
     live.lastSuccess = Date.now();
@@ -259,7 +324,7 @@ async function poll(leader = true) {
   const txs = (await Promise.all(blocks.map((b) => fetchBlockTxs(b, "live").catch(() => [] as Transaction[])))).flat();
   applyBlocks(blocks, txs);
   channel?.postMessage({ type: "blocks", blocks, txs, clockOffset: live.clockOffset });
-  return blocks.length === 100; // more to catch up
+  return false;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

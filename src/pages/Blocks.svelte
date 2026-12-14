@@ -3,7 +3,7 @@
   import { onDestroy, untrack } from "svelte";
   import Addr from "../components/Addr.svelte";
   import Pager from "../components/Pager.svelte";
-  import { get } from "../lib/api";
+  import { blocksRange } from "../lib/blocks";
   import { live } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { route, setQuery } from "../lib/router.svelte";
@@ -21,8 +21,8 @@
     const hi = top - (page - 1) * SIZE;
     const lo = Math.max(1, hi - SIZE + 1);
     if (hi < 1) return [] as Block[];
-    const body = await get(`/blocks?height.from=${lo}&height.to=${hi}&orderBy=height:desc&limit=${SIZE}`, "interactive", signal);
-    return body.data as Block[];
+    // one list query when the list lane is open, else one request per block (see src/lib/blocks.ts)
+    return (await blocksRange(lo, hi, "interactive", signal, live.blocks)).reverse();
   });
   onDestroy(() => l.destroy());
 

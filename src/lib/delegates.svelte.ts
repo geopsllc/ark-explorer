@@ -10,11 +10,14 @@
  *   order, cached for 30 min (51 counts take a few seconds).
  * - Missed blocks: the API has no missed-block data, so it is derived from block timestamps: a
  *   gap between two consecutive blocks means the slots in between were missed, and the forging
- *   order says by whom. The last MISSED_WINDOW_HOURS (24) are scanned once, 100 blocks per request
- *   (~108 requests for 24 h, background priority), then kept current from live blocks and cached,
- *   so a returning visitor only scans what is new.
+ *   order says by whom. The last MISSED_WINDOW_HOURS (24) are scanned once, then kept current from
+ *   live blocks and cached, so a returning visitor only scans what is new. `/blocks` list queries
+ *   are throttled to ~1 per 25 s (see src/lib/api.ts), so the window is read per delegate instead
+ *   (`/delegates/{pk}/blocks`, not limited: ~3 pages per active delegate for 24 h, bulk priority);
+ *   the top of the window and short catch-ups come from the live window or by height.
  */
 import { get } from "./api";
+import { blockAt, blocksByForgers, blocksRange } from "./blocks";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
 import { chain, guessOrder, knownOrder, roundOf, roundOrder, slotAt, slotOf } from "./chain";
 import { healthFromStreak } from "./roundview";
@@ -325,9 +328,32 @@ function recount() {
 
 const toPoint = (b: Block): Point => ({ height: b.height, slot: slotOf(b.timestamp.epoch), pk: b.generator.publicKey });
 
+/** Blocks in [from, to] (at most 100) as points: the live window first, then by height or one list query. */
 async function rangeAsc(from: number, to: number, priority: "bulk" | "background" = "bulk") {
-  const body = await get(`/blocks?height.from=${from}&height.to=${to}&orderBy=height:asc&limit=100`, priority);
-  return (body.data as Block[]).map(toPoint);
+  return (await blocksRange(from, to, priority, undefined, live.blocks)).map(toPoint);
+}
+
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Every block in [from, to] as points, oldest first, read per delegate. Heights no delegate in the
+ * directory covered (one that just appeared) are read by height when few; the result is the
+ * contiguous run that ends at `to` (empty if `to` itself could not be read).
+ */
+async function windowPoints(from: number, to: number): Promise<Point[]> {
+  const forgers = dir.list.filter((d) => (d.blocks.last?.height ?? 0) >= from).map((d) => d.publicKey);
+  const { blocks, missing } = await blocksByForgers(from, to, forgers, "bulk");
+  const byHeight = new Map(blocks.map((b) => [b.height, b]));
+  if (missing.length && missing.length <= 25) {
+    for (const b of await Promise.all(missing.map((h) => blockAt(h, "bulk")))) if (b) byHeight.set(b.height, b);
+  }
+  const out: Block[] = [];
+  for (let h = to; h >= from; h--) {
+    const b = byHeight.get(h);
+    if (!b) break;
+    out.push(b);
+  }
+  return out.reverse().map(toPoint);
 }
 
 let scanning = false;
@@ -393,17 +419,32 @@ async function fillBack() {
         await new Promise((r) => setTimeout(r, 3000));
         continue;
       }
+      if (!dir.loaded) {
+        await pause(2000); // the directory names the delegates whose blocks are read
+        continue;
+      }
       try {
         const lo = scan.lo;
-        const pts = await rangeAsc(Math.max(1, lo - 100), lo - 1);
+        // the rest of the window holds at most one block per slot
+        const need = scan.loSlot - (slotAt(nowMs()) - windowSlots());
+        let pts = await windowPoints(Math.max(1, lo - need), lo - 1);
+        // per-delegate reading left a hole right below the scan: one list query (waits for the lane)
+        if (!pts.length) pts = await rangeAsc(Math.max(1, lo - 100), lo - 1);
         if (!pts.length) break;
-        await enqueue(async () => {
-          if (!scan || scan.lo !== lo) return; // the scan was restarted meanwhile
-          scan.events.push(...(await eventsIn([...pts, { height: scan.lo, slot: scan.loSlot }])));
-          scan.lo = pts[0].height;
-          scan.loSlot = pts[0].slot;
-          recount();
-        });
+        // applied 100 blocks at a time, newest first: `guessOrder` works from the last few rounds
+        // seen (roundSeen keeps 12), so a whole day at once would leave every older gap to a fetch
+        for (let end = pts.length; end > 0; end -= 100) {
+          const part = pts.slice(Math.max(0, end - 100), end);
+          let gone = false;
+          await enqueue(async () => {
+            if (!scan || scan.lo !== part.at(-1)!.height + 1) return void (gone = true); // restarted meanwhile
+            scan.events.push(...(await eventsIn([...part, { height: scan.lo, slot: scan.loSlot }])));
+            scan.lo = part[0].height;
+            scan.loSlot = part[0].slot;
+            recount();
+          });
+          if (gone) break;
+        }
       } catch {
         await new Promise((r) => setTimeout(r, 5000));
       }

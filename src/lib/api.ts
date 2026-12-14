@@ -14,6 +14,13 @@
  * - Newest-first pages more than ~20k rows deep usually 500; oldest-first works at any depth in
  *   1-2.5 s, so deep pages are read oldest-first and reversed (see `pagedNewestFirst`).
  *
+ * - Polling limiter (since 2026-12-14): `/blocks` list queries with a query string (height ranges,
+ *   `?limit=N`, generator filters) let about one request per ~25 s through per IP and answer the rest
+ *   with a 429 whose body says "not intended for frequent production polling". `/blocks/last`,
+ *   `/blocks/{height|id}` and `/blocks/{id}/transactions` are not limited. List queries therefore go
+ *   through one lane, spaced LIST_GAP_MS apart and shared by all tabs; such a 429 only closes that
+ *   lane (it does not pause the host). See `listWait` and src/lib/blocks.ts.
+ *
  * Priorities:
  * - interactive (what the user is looking at): 10 s timeout, 500 retried after 0.3 s and 1 s,
  *   network errors after 0.5 s and 1.5 s, 4xx never.
@@ -23,7 +30,8 @@
  *   a slightly smaller share. It still has to fit next to the ~100-request burst of voter counts and
  *   directory pages on a first visit, or it stalls for a whole minute.
  */
-import { PRIMARY_API, REQUEST_BUDGET } from "./site";
+import { PRIMARY_API, REQUEST_BUDGET, STORE } from "./site";
+import { load, save } from "./storage";
 
 export type Priority = "interactive" | "live" | "background" | "bulk";
 
@@ -37,6 +45,27 @@ export class RateLimitError extends ApiError {
   constructor(public seconds: number) {
     super(`The API rate limit was reached. Retrying in ${Math.max(1, Math.ceil(seconds))}s…`, 429);
   }
+}
+
+/** A 429 from the polling limiter (see the header): only the list lane is closed. */
+export class ListLimitError extends RateLimitError {}
+
+/** Paths the polling limiter covers: `/blocks` with a query string. */
+export const isLimitedPath = (path: string) => /^\/blocks\?/.test(path);
+const LIST_GAP_MS = 26_000;
+const listKey = `${STORE}:listNext`;
+let listNext = 0; // earliest start of the next list query (this tab); other tabs via localStorage
+
+function sharedListNext(): number {
+  return Math.max(listNext, load<number>(listKey) ?? 0);
+}
+function bookList(at: number) {
+  listNext = at;
+  save(listKey, at);
+}
+/** Milliseconds until a limited list query may be sent (0 = now). */
+export function listWait(): number {
+  return Math.max(0, sharedListNext() - Date.now());
 }
 
 const TIMEOUT: Record<Priority, number> = { interactive: 10_000, live: 3_000, background: 8_000, bulk: 8_000 };
@@ -107,7 +136,21 @@ function startProbe() {
   })();
 }
 
+/** Wait for the list lane (limited paths only). Live never waits: its poll does not use lists. */
+async function acquireList(priority: Priority, signal?: AbortSignal) {
+  for (;;) {
+    const wait = listWait();
+    if (wait === 0) break;
+    if (priority === "live") throw new ListLimitError(wait / 1000);
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    await sleep(Math.min(wait, 1000));
+  }
+  bookList(Date.now() + LIST_GAP_MS);
+}
+
 async function once(path: string, priority: Priority, signal?: AbortSignal): Promise<any> {
+  const limited = isLimitedPath(path);
+  if (limited) await acquireList(priority, signal);
   await acquire(priority);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), TIMEOUT[priority]);
@@ -125,6 +168,11 @@ async function once(path: string, priority: Priority, signal?: AbortSignal): Pro
   }
   if (res.status === 429) {
     stats.last429 = Date.now();
+    const text = await res.text().catch(() => "");
+    if (limited || /production polling/i.test(text)) {
+      bookList(Date.now() + LIST_GAP_MS);
+      throw new ListLimitError(LIST_GAP_MS / 1000);
+    }
     startProbe();
     throw new RateLimitError(PROBE_MS / 1000);
   }
@@ -150,6 +198,11 @@ export async function get(path: string, priority: Priority = "interactive", sign
       return await once(path, priority, signal);
     } catch (e: any) {
       if (e?.name === "AbortError") throw e;
+      if (e instanceof ListLimitError) {
+        // another tab or app on this IP used the lane: the next attempt waits for it to reopen
+        if (priority !== "live" && rate++ < 2) continue;
+        throw e;
+      }
       if (e instanceof RateLimitError) {
         // one silent retry when the wait is short and the user is waiting on it
         if (priority === "interactive" && rate === 0 && e.seconds * 1000 <= MAX_SILENT_WAIT_MS) {
