@@ -14,12 +14,15 @@
  * - Newest-first pages more than ~20k rows deep usually 500; oldest-first works at any depth in
  *   1-2.5 s, so deep pages are read oldest-first and reversed (see `pagedNewestFirst`).
  *
- * - Polling limiter (since 2026-12-14): `/blocks` list queries with a query string (height ranges,
- *   `?limit=N`, generator filters) let about one request per ~25 s through per IP and answer the rest
- *   with a 429 whose body says "not intended for frequent production polling". `/blocks/last`,
- *   `/blocks/{height|id}` and `/blocks/{id}/transactions` are not limited. List queries therefore go
- *   through one lane, spaced LIST_GAP_MS apart and shared by all tabs; such a 429 only closes that
- *   lane (it does not pause the host). See `listWait` and src/lib/blocks.ts.
+ * - Polling limiter (since 2026-12-14): `/blocks` list queries with a query string (`?limit=N`,
+ *   `?id=a,b`, open-ended `height.from`, generator filters) let about one request per ~25 s through
+ *   per IP and answer the rest with a 429 whose body says "not intended for frequent production
+ *   polling". Bounded ranges (both `height.from` and `height.to`) are exempt (re-measured
+ *   2026-12-15: 10 in a row, all 200, while the others were refused), as are `/blocks/last`,
+ *   `/blocks/{height|id}` and `/blocks/{id}/transactions`. Limited queries go through one lane,
+ *   spaced LIST_GAP_MS apart and shared by all tabs; such a 429 only closes that lane (it does not
+ *   pause the host). Should a bounded range ever be refused too, bounded ranges join the lane for
+ *   RANGES_LIMITED_MS (all tabs). See `listWait`, `rangeWait` and src/lib/blocks.ts.
  *
  * Priorities:
  * - interactive (what the user is looking at): 10 s timeout, 500 retried after 0.3 s and 1 s,
@@ -50,11 +53,26 @@ export class RateLimitError extends ApiError {
 /** A 429 from the polling limiter (see the header): only the list lane is closed. */
 export class ListLimitError extends RateLimitError {}
 
-/** Paths the polling limiter covers: `/blocks` with a query string. */
-export const isLimitedPath = (path: string) => /^\/blocks\?/.test(path);
+/** A `/blocks` list query bounded on both ends (`height.from` and `height.to`). */
+const isBoundedRange = (path: string) =>
+  /^\/blocks\?/.test(path) && /[?&]height\.from=/.test(path) && /[?&]height\.to=/.test(path);
+/** Paths the polling limiter covers: `/blocks` with a query string, bounded ranges only while they are refused too. */
+export const isLimitedPath = (path: string) => /^\/blocks\?/.test(path) && (!isBoundedRange(path) || rangesLimited());
 const LIST_GAP_MS = 26_000;
 const listKey = `${STORE}:listNext`;
 let listNext = 0; // earliest start of the next list query (this tab); other tabs via localStorage
+
+/** After a bounded range is refused, ranges use the lane this long (then they are tried freely again). */
+const RANGES_LIMITED_MS = 60 * 60_000;
+const rangesKey = `${STORE}:rangesLimitedUntil`;
+let rangesUntil = 0;
+function rangesLimited(): boolean {
+  return Date.now() < Math.max(rangesUntil, load<number>(rangesKey) ?? 0);
+}
+function markRangesLimited() {
+  rangesUntil = Date.now() + RANGES_LIMITED_MS;
+  save(rangesKey, rangesUntil);
+}
 
 function sharedListNext(): number {
   return Math.max(listNext, load<number>(listKey) ?? 0);
@@ -66,6 +84,10 @@ function bookList(at: number) {
 /** Milliseconds until a limited list query may be sent (0 = now). */
 export function listWait(): number {
   return Math.max(0, sharedListNext() - Date.now());
+}
+/** Milliseconds until a bounded height-range query may be sent: 0 unless ranges are limited too. */
+export function rangeWait(): number {
+  return rangesLimited() ? listWait() : 0;
 }
 
 const TIMEOUT: Record<Priority, number> = { interactive: 10_000, live: 3_000, background: 8_000, bulk: 8_000 };
@@ -170,6 +192,7 @@ async function once(path: string, priority: Priority, signal?: AbortSignal): Pro
     stats.last429 = Date.now();
     const text = await res.text().catch(() => "");
     if (limited || /production polling/i.test(text)) {
+      if (isBoundedRange(path) && !limited) markRangesLimited();
       bookList(Date.now() + LIST_GAP_MS);
       throw new ListLimitError(LIST_GAP_MS / 1000);
     }

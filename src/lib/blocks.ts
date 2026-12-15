@@ -1,15 +1,15 @@
 /**
- * Reading blocks under api.ark.io's polling limiter (see src/lib/api.ts): `/blocks` list queries
- * get about one request per ~25 s per IP, while `/blocks/last`, `/blocks/{height}` and
- * `/delegates/{pk}/blocks` are not limited. Every height-range read goes through `blocksRange`,
- * which uses whatever is cheapest right now:
+ * Reading blocks under api.ark.io's polling limiter (see src/lib/api.ts): most `/blocks` list
+ * queries get about one request per ~25 s per IP, but bounded height ranges, `/blocks/last`,
+ * `/blocks/{height}` and `/delegates/{pk}/blocks` are not limited. Every height-range read goes
+ * through `blocksRange`, which uses whatever is cheapest right now:
  *
  * - blocks the live window already holds cost nothing;
  * - a few missing heights are read one by one (`/blocks/{height}`, in parallel);
- * - more than that use one list query when the list lane is open, else one by one when there
- *   are at most SINGLE_MAX_BUSY of them, else the list query waits for the lane.
+ * - more than that use one bounded range query; only if ranges are limited again (see `rangeWait`)
+ *   and the lane is busy, up to SINGLE_MAX_BUSY are read one by one rather than waiting.
  */
-import { get, listWait, type Priority } from "./api";
+import { get, rangeWait, type Priority } from "./api";
 import type { Block } from "./types";
 
 /** Up to this many missing heights are always read one by one. */
@@ -38,7 +38,7 @@ async function singles(heights: number[], priority: Priority, signal?: AbortSign
   return rows.filter((b): b is Block => !!b);
 }
 
-/** One list query for [from, to] (at most 100 heights), oldest first. Uses the list lane. */
+/** One bounded range query for [from, to] (at most 100 heights), oldest first. */
 async function listRange(from: number, to: number, priority: Priority, signal?: AbortSignal): Promise<Block[]> {
   const body = await get(`/blocks?height.from=${from}&height.to=${to}&orderBy=height:asc&limit=100`, priority, signal);
   return body.data as Block[];
@@ -66,7 +66,7 @@ export async function blocksRange(
     const lo = missing[0];
     const hi = missing[missing.length - 1];
     let rows: Block[];
-    if (missing.length <= SINGLE_MAX || (missing.length <= SINGLE_MAX_BUSY && listWait() > 0)) {
+    if (missing.length <= SINGLE_MAX || (missing.length <= SINGLE_MAX_BUSY && rangeWait() > 0)) {
       rows = await singles(missing, priority, signal);
     } else {
       rows = await listRange(lo, hi, priority, signal);

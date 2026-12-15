@@ -7,14 +7,15 @@
  * 2-3 requests per 8 s block (~20/min) and a block is on screen ~1-2 s after it is forged.
  * Each poll is one `/blocks/last` (not covered by api.ark.io's polling limiter, unlike the
  * `/blocks?height.from=` list query it replaced: see src/lib/api.ts); blocks skipped between two
- * polls are read by height. The initial window takes one list query when the list lane is open,
- * else the newest RESYNC_QUICK blocks by height now and the rest once the lane opens.
+ * polls are read by height. The initial window takes one bounded range query (exempt from the lane),
+ * (or, while ranges are limited too and the lane is busy, the newest RESYNC_QUICK blocks by height
+ * now and the rest once the lane opens).
  *
  * Only one visible tab per browser polls (leader election over localStorage); it shares what it
  * gets with the other tabs over BroadcastChannel, so extra tabs cost no requests. Hidden tabs
  * stop polling and catch up when they become visible again.
  */
-import { ApiError, get, ListLimitError, listWait, RateLimitError } from "./api";
+import { ApiError, get, ListLimitError, rangeWait, RateLimitError } from "./api";
 import { blockAt, blocksRange, lastBlock } from "./blocks";
 import { STORE } from "./site";
 import { chain, roundOf, roundOrder, roundStart, slotAt, slotOf, slotStartMs } from "./chain";
@@ -195,7 +196,7 @@ async function resync(priority: "interactive" | "live" = "interactive") {
   }
   const lo = Math.max(1, h - KEEP_BLOCKS + 1);
   let blocks: Block[] | null = null;
-  if (listWait() === 0) {
+  if (rangeWait() === 0) {
     // one list query, without waiting or retrying: another app on this IP may have used the lane
     blocks = await blocksRange(lo, h, "live").catch((e) => {
       if (e instanceof ListLimitError) return null;
