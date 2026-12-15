@@ -119,7 +119,7 @@ export interface Seat {
   address: string;
   /** vote weight at the round's start (base units) */
   votes: string;
-  /** place by vote weight at the round's start (ranking_rank) */
+  /** the relay's ranking_rank: still counts validators resigned for not forging, so not used for ranks */
   voteRank?: number;
 }
 

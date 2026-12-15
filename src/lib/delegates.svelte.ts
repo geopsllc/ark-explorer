@@ -335,14 +335,7 @@ function applyDeltas(list: VoteDelta[]) {
     }
   }
   if (!changed) return;
-  // vote ranks by the new totals (ties keep their order)
-  const ranked = dir.list
-    .filter((d) => !d.isResigned)
-    .sort((a, b) => {
-      const x = BigInt(b.votes) - BigInt(a.votes);
-      return x > 0n ? 1 : x < 0n ? -1 : (a.voteRank || 1e9) - (b.voteRank || 1e9);
-    });
-  ranked.forEach((d, i) => (d.voteRank = i + 1));
+  rankByVotes();
   // the seats are arranged by votes too (who holds a seat changes only at an election check)
   dir.list
     .filter((d) => d.seated && d.rank > 0)
@@ -357,8 +350,29 @@ function applyDeltas(list: VoteDelta[]) {
 }
 
 /**
- * Seats from the round's /round/validators (read every round anyway): the seat (`rank`), and the
- * vote rank and weight at the round's start of each seated validator. Everyone else is unseated.
+ * Vote ranks by the current totals, among validators that can hold a seat: the resigned (also those
+ * the chain resigned for not forging) have none. Ties keep their order. Returns whether any changed.
+ */
+function rankByVotes(): boolean {
+  let changed = false;
+  dir.list
+    .filter((d) => !d.isResigned)
+    .sort((a, b) => {
+      const x = BigInt(b.votes) - BigInt(a.votes);
+      return x > 0n ? 1 : x < 0n ? -1 : (a.voteRank || 1e9) - (b.voteRank || 1e9);
+    })
+    .forEach((d, i) => {
+      if (d.voteRank !== i + 1) (d.voteRank = i + 1), (changed = true);
+    });
+  for (const d of dir.list) if (d.isResigned && d.voteRank !== undefined) (d.voteRank = undefined), (changed = true);
+  return changed;
+}
+
+/**
+ * Seats from the round's /round/validators (read every round anyway): the seat (`rank`) and the
+ * weight at the round's start of each seated validator. Everyone else is unseated. Its
+ * `ranking_rank` is not used: it still counts validators the chain resigned for not forging, so
+ * the vote ranks are worked out here from the weights.
  * Runs once per confirmed round, and again (`force`) after each snapshot.
  */
 let seatsOfRound = 0;
@@ -374,15 +388,14 @@ function applySeats(force = false) {
   for (const d of dir.list) {
     const s = seat.get(d.address.toLowerCase());
     const rank = s ? s.rank : 0;
-    const voteRank = s?.voteRank ?? d.voteRank;
-    if (d.rank !== rank || !!d.seated !== !!s || d.voteRank !== voteRank || (s && d.votes !== s.votes)) {
+    if (d.rank !== rank || !!d.seated !== !!s || (s && d.votes !== s.votes)) {
       d.rank = rank;
       d.seated = !!s;
-      d.voteRank = voteRank;
       if (s) d.votes = s.votes;
       changed = true;
     }
   }
+  if (rankByVotes()) changed = true;
   if (changed) {
     dir.list = sortList([...dir.list]);
     index();
