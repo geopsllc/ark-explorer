@@ -547,7 +547,8 @@ def voter_ratios(voters, V, addr, boundary_run, runs_window, per_run, v_runs=Non
                           / (v_runs[j + 1] - minus) for j in range(first, last))
             else:
                 due = (cum[last] - cum[first]) * voters[a] / (V - minus)
-            out[a] = (got / due, due)
+            if due > 0:  # no weight in any of its runs: nothing to measure it against
+                out[a] = (got / due, due)
     return out
 
 
@@ -757,8 +758,11 @@ def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None
             continue
         v_part = 0
         if a in voters:
-            r = ratios.get(a, (p / due100[a], 0))[0]
-            v_part = p if (hi is None or r <= hi or a in capped) else min(p, est * due100[a])
+            # a voter with no weight in the window (emptied its wallet, or voted with an empty one)
+            # has nothing to measure against: what it got counts as a voter payout (paid for time
+            # before the window), never as operator income
+            r = ratios[a][0] if a in ratios else (p / due100[a] if due100[a] > 0 else None)
+            v_part = p if (r is None or hi is None or r <= hi or a in capped) else min(p, est * due100[a])
         v_part += min(redirected_to.get(a, 0), p - v_part)
         rest = p - v_part
         is_op = rest > 0 and (a in voters or (rest >= 0.01 * F and seen[a] >= max(1, 0.5 * n_runs))

@@ -9,6 +9,7 @@
   import { route, setQuery } from "../lib/router.svelte";
   import { get } from "../lib/api";
   import { live } from "../lib/live.svelte";
+  import { chain } from "../lib/chain";
 
   type Row = {
     rank: number; username: string; address: string; payer: string | null;
@@ -57,17 +58,29 @@
   });
 
   // Votes change between crawls (a big voter moving shifts everyone's cut), so the calculator uses
-  // the live vote totals: one request for all active delegates.
+  // the live vote totals and ranks: one request for the top 100. A validator that has dropped out of
+  // the forging seats since the crawl forges nothing, so it is left off the page.
   let liveVotes = $state<Record<string, number>>({});
+  let liveRank = $state<Record<string, number>>({});
+  let ranksLive = $state(false);
   async function checkVotes() {
     try {
       const body = await get(`/delegates?limit=100`, "background");
-      for (const v of body.data ?? []) liveVotes[v.address] = Number(v.votes) / 1e8;
+      for (const v of body.data ?? []) {
+        liveVotes[v.address] = Number(v.votes) / 1e8;
+        liveRank[v.address] = Number(v.rank);
+      }
+      ranksLive = true;
     } catch {
       /* keep the crawl's value */
     }
   }
   const votesOf = (d: Row) => liveVotes[d.address] ?? d.votes;
+  /** live rank; 0 = below the top 100 */
+  const rankOf = (d: Row) => (ranksLive ? (liveRank[d.address] ?? 0) : d.rank);
+  /** out of the forging seats now (by the live ranks): left off the page */
+  const isOut = (d: Row) => ranksLive && !(rankOf(d) > 0 && rankOf(d) <= chain.activeDelegates);
+  const shown = $derived(data ? data.delegates.filter((d) => !isOut(d)) : []);
 
   // The crawl runs every 6 hours; the latest payout is checked live (one request per delegate)
   // so "Last" and "gone dark" are current.
@@ -112,22 +125,22 @@
 
   const rows = $derived.by(() => {
     if (!data) return [];
-    const list = data.delegates.map((d) => ({ d, r: reward(d, amount) }));
+    const list = shown.map((d) => ({ d, r: reward(d, amount) }));
     const val = (x: (typeof list)[number]): number => {
       switch (sort) {
         case "reward": return x.r.day ?? -1;
         case "share": return isDark(x.d) ? -1 : x.d.shareRaw;
         case "votes": return votesOf(x.d);
         case "voters": return x.d.voters;
-        case "rank": return x.d.rank;
+        case "rank": return rankOf(x.d) || 1e6;
         case "last": return lastOf(x.d);
       }
     };
-    return list.sort((a, b) => (desc ? val(b) - val(a) : val(a) - val(b)) || a.d.rank - b.d.rank);
+    return list.sort((a, b) => (desc ? val(b) - val(a) : val(a) - val(b)) || (rankOf(a.d) || 1e6) - (rankOf(b.d) || 1e6));
   });
 
-  const paying = $derived(data ? data.delegates.filter((d) => !isDark(d)) : []);
-  const dark = $derived(data ? data.delegates.filter((d) => isDark(d)) : []);
+  const paying = $derived(shown.filter((d) => !isDark(d)));
+  const dark = $derived(shown.filter((d) => isDark(d)));
   const medianShare = $derived.by(() => {
     const s = paying.map((d) => d.share).sort((a, b) => a - b);
     return s.length ? s[Math.floor(s.length / 2)] : null;
@@ -222,7 +235,7 @@
           <tbody>
             {#each rows as { d, r } (d.address)}
               <tr class="row" class:dark={isDark(d)} class:sel={open === d.address} onclick={() => (open = open === d.address ? null : d.address)}>
-                <td class="num faint right">{d.rank}</td>
+                <td class="num faint right">{rankOf(d) || "–"}</td>
                 <td>
                   <span class="name">
                     <svg class="chev" class:open={open === d.address} viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2 L6.5 5 L3.5 8" /></svg>
