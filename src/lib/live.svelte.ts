@@ -36,7 +36,9 @@ export type { RoundInfo };
 const KEEP_BLOCKS = 100;
 const KEEP_TXS = 100;
 /** RPC polls after the next block is due (head + 8 s); RPC has a block 1-1.4 s after its timestamp */
-const HEAD_OFFSETS = [900, 1300, 1700, 2200, 2800, 3600, 5000, 7000];
+// rc.10 (2026-12-15, 25 blocks): RPC had a round-0 block 0.5 s after it was due in 24 of 25 (0.7 s
+// in the other), answering ~0.75-1.1 s after the block's timestamp (rc.9: 1.2-3 s)
+const HEAD_OFFSETS = [500, 800, 1100, 1500, 2000, 2800, 3600, 5000, 7000];
 /** REST fallback polls (no RPC) after the next block is due on REST (tip + 2 × 8 s: it lags a block) */
 const POLL_OFFSETS = [700, 1200, 1700, 2300, 3000, 4000, 5500, 7000];
 /** REST polls after the tip watcher saw REST should have more (it gets block N ~0.7 s after RPC has N+1) */
@@ -83,7 +85,7 @@ export function onNewBlocks(fn: Listener): () => void {
 export const nowMs = () => Date.now() + live.clockOffset;
 
 // ---------- clock correction ----------
-// RPC has a block 1-1.4 s after its timestamp (testnet, Nov 2026). If the arrival delay is far
+// RPC has a block ~0.75-1.1 s after its timestamp (rc.10 testnet, Dec 2026; 1-1.4 s on rc.9). If the arrival delay is far
 // outside that the local clock is wrong; correct it so countdowns and "proposing now" stay right.
 // (REST arrivals say nothing about the clock: they depend on when the NEXT block is committed.)
 // Only tight samples count: the block must have been missing from a poll made shortly before the
@@ -91,7 +93,7 @@ export const nowMs = () => Date.now() + live.clockOffset;
 // says nothing about the clock, and counting it would push the poll schedule later and later.
 const delays: number[] = [];
 const TIGHT_MS = 1500;
-const EXPECTED_DELAY_MS = 1100;
+const EXPECTED_DELAY_MS = 800;
 function noteArrival(ms: number) {
   const d = Date.now() - ms;
   if (d < -120_000 || d > 120_000) return;
