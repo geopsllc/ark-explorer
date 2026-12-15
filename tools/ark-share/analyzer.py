@@ -128,7 +128,7 @@ from collections import defaultdict
 from ms_api import Client, ApiError
 
 SATOSHI = 10 ** 18          # wei per TARK (the name stays from ARK Core's 10^8)
-ROUND = 53                  # validators per round
+ROUND = 51                  # validators per round (main() reads roundValidators; 53 before rc.10)
 BLOCK_TIME = 8              # seconds per block (more after missed proposals)
 RUN_GAP = 20 * 60           # txs closer than this belong to the same payout run
 MERGE_GAP = 2 * 3600        # ...or closer than this, when runs are >= MERGE_IF apart
@@ -1341,8 +1341,9 @@ def analyze_delegate(c, delegate, now, reward, votes=None):
 
 
 def main():
+    global ROUND
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--limit", type=int, default=ROUND, help="how many active validators (by rank)")
+    ap.add_argument("--limit", type=int, help="how many active validators (by rank; default: a round)")
     ap.add_argument("--only", help="comma-separated usernames")
     ap.add_argument("--json", help="write full results here")
     ap.add_argument("--page", help="write the explorer page's compact JSON here")
@@ -1353,7 +1354,19 @@ def main():
 
     c = Client(verbose=True)
     now = int(time.time())
-    reward = int(c.get("/node/configuration")["data"]["constants"]["reward"])
+    constants = c.get("/node/configuration")["data"]["constants"]
+    reward = int(constants["reward"])
+    ROUND = int(constants.get("roundValidators") or ROUND)
+    if not args.limit:
+        args.limit = ROUND
+    if reward == 0:
+        # no block rewards yet (the rc.10 testnet pays none until 25,855,083): nothing to share, and
+        # an empty page replaces data left from an older chain
+        print("block reward is 0: writing an empty share list", file=sys.stderr)
+        if args.page:
+            with open(args.page, "w") as f:
+                json.dump({"generated": now, "rewardPerBlock": 0, "delegates": []}, f)
+        return 0
     delegates = []
     for v in c.pages("/validators", max_pages=5):
         a = v.get("attributes") or {}

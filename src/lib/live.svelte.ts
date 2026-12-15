@@ -253,7 +253,7 @@ async function syncRound(): Promise<void> {
 // ---------- the next round's order before REST has it ----------
 // Mainsail draws each round's validators in the consensus contract (shuffled with prevrandao, so
 // it cannot be computed) when the previous round's last block is committed; the proposer of turn
-// s is list[(totalRound + s) % 53]. REST publishes the round only once it has that last block,
+// s is list[(totalRound + s) % R]. REST publishes the round only once it has that last block,
 // which is one block (or a missed turn, ~17 s) after RPC shows it, so the new round's first turns
 // had no countdown, Now or Late. JSON-RPC eth_call answers from the latest state only (block tags
 // are ignored), so the running round's list is read while it runs, and the next one right after
@@ -489,9 +489,24 @@ async function loop() {
 
 // ---------- the tip watcher (JSON-RPC) ----------
 const hexNum = (x: string) => Number(BigInt(x));
+/**
+ * rc.10 made RPC block timestamps whole UNIX seconds (REST keeps ms). Blocks proposed in round 0
+ * are exactly blockTime apart, so the ms are taken from the REST tip when that lands in the same
+ * second (otherwise the start of the second: up to 999 ms early). Older nodes gave ms.
+ */
+const rpcMs = (height: number, x: string) => {
+  const t = hexNum(x);
+  if (t >= 1e12) return t;
+  const tip = live.tip;
+  if (tip && height > tip.height) {
+    const guess = Math.round(tip.timestamp.unix * 1000) + (height - tip.height) * chain.blocktime * 1000;
+    if (Math.floor(guess / 1000) === t) return guess;
+  }
+  return t * 1000;
+};
 const toHead = (b: any): Head => ({
   height: hexNum(b.number),
-  ms: hexNum(b.timestamp),
+  ms: rpcMs(hexNum(b.number), b.timestamp),
   proposer: checksum(b.miner),
   hash: String(b.hash).replace(/^0x/, ""),
 });

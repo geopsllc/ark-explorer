@@ -4,11 +4,11 @@
  *
  * Mainsail has no time slots: a "slot" here is one proposal turn (one consensus round of one
  * block number), numbered from 0 at the round's first block number. Turn s belongs to
- * order[s % 53]. Mainsail rules (see chain.ts):
- * - a round is 53 BLOCKS; a block proposed in consensus round r used turns s…s+r of its block
+ * order[s % R]. Mainsail rules (see chain.ts):
+ * - a round is R (roundValidators, 51) BLOCKS; a block proposed in consensus round r used turns s…s+r of its block
  *   number, and the proposers of turns s…s+r-1 missed;
  * - so every miss pushes the rotation on by one turn: validators from the start of the order get
- *   extra turns (a down validator can get several and miss them all) until the round has its 53
+ *   extra turns (a down validator can get several and miss them all) until the round has its R
  *   blocks, as on ARK Core;
  * - rarely a block is committed in a later consensus round than it was proposed in (another
  *   proposer re-proposed it). Those turns are "skipped": nobody missed them, but they still move
@@ -125,7 +125,7 @@ function turnStatus(r: RoundInfo, s: number, tipSlot: number, curSlot: number, t
 }
 
 /**
- * Forging View: one row per turn of the round. It starts with 53 rows; every missed turn adds one
+ * Forging View: one row per turn of the round. It starts with R rows; every missed turn adds one
  * at the end, for the validator whose extra turn that is. Ends at the round's last block (when
  * complete) or at roundEndSlot.
  */
@@ -194,7 +194,7 @@ export function missedBefore(list: string[], b: RoundBlock): string[] {
  * - forging: produced a block on its last turn;
  * - missed: missed its last turn (a restart or a network hiccup costs one turn);
  * - dead ("not-forging"): 2 turns in a row at least half a rotation apart, or 3+.
- * Turns are normally a rotation (53 turns) apart, but at a round change the new order can put two
+ * Turns are normally a rotation (R turns) apart, but at a round change the new order can put two
  * turns of one validator back to back: two misses that close prove little, so they stay "missed"
  * until the span (or a third miss) shows real downtime.
  */

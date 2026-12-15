@@ -4,7 +4,7 @@
  *  - every block lands on a turn whose proposer (by the calibrated order) is the block's proposer;
  *  - the Forging View's missed turns are exactly the misses the blocks record (sum of block.round),
  *    by the same validators that missedBefore() names (which the missed-block scan uses);
- *  - a complete round has 53 blocks and 53 + misses + skipped rows;
+ *  - a complete round has R blocks and R + misses + skipped rows (R = roundValidators, 51 since rc.10);
  *  - a block known only by its proposer (JSON-RPC, before REST has it) gets its consensus round
  *    right from the order (inferRound), except right after a re-proposal.
  * Plus synthetic rounds for the edge cases (misses at the start, extra turns, a re-proposal).
@@ -14,12 +14,12 @@
 import { addBlock, buildRound, inferRound, missedBefore, roundSlots, validatorStatus, type RoundBlock } from "../src/lib/roundview.ts";
 
 const API = "https://testnet.mainsailhq.com/api";
-const N = 53;
 const get = async (p: string) => {
   const r = await fetch(API + p, { headers: { "User-Agent": "curl/8.7.1" } });
   if (!r.ok) throw new Error(`${p}: ${r.status}`);
   return r.json();
 };
+const N = Number((await get("/node/configuration")).data.constants.roundValidators);
 
 let failures = 0;
 const check = (ok: boolean, msg: string) => {

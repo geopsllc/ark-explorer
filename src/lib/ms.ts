@@ -248,7 +248,8 @@ export function mapValidator(v: any): Delegate {
     forged: {
       fees: String(a.validatorForgedFees ?? "0"),
       rewards: String(a.validatorForgedRewards ?? "0"),
-      total: String(a.validatorForgedTotal ?? "0"),
+      // rc.10 lists no forged totals (no rewards before 25,855,083): add them up when missing
+      total: String(a.validatorForgedTotal ?? BigInt(a.validatorForgedFees ?? 0) + BigInt(a.validatorForgedRewards ?? 0)),
     },
     voters: a.validatorVotersCount,
     blsPublicKey: a.validatorPublicKey || undefined,
