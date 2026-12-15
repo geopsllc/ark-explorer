@@ -88,10 +88,18 @@ const sortList = (list: Delegate[]) =>
       a.username.localeCompare(b.username),
   );
 
-function merge(rows: Delegate[]) {
-  const map = new Map(dir.list.map((d) => [d.publicKey, d]));
+/**
+ * Merge rows into the list. With `replace` (a fresh snapshot) the list becomes just `rows`, and
+ * only each validator's last block is carried over: the snapshot has none, and for a validator
+ * that went dark it came from a one-time lookup that would not run again.
+ */
+function merge(rows: Delegate[], replace = false) {
+  const before = new Map(dir.list.map((d) => [d.publicKey, d]));
+  const map = replace ? new Map<string, Delegate>() : new Map(before);
   for (const r of rows) {
-    const old = map.get(r.publicKey);
+    const prev = before.get(r.publicKey);
+    if (prev?.blocks.last && (!r.blocks.last || prev.blocks.last.height > r.blocks.last.height)) r.blocks.last = prev.blocks.last;
+    const old = replace ? undefined : prev;
     if (old?.blocks.last && (!r.blocks.last || old.blocks.last.height > r.blocks.last.height)) r.blocks.last = old.blocks.last;
     // live blocks counted since the snapshot was read
     if (old && old.blocks.produced > r.blocks.produced && !r.production.assigned) r.blocks.produced = old.blocks.produced;
@@ -126,9 +134,8 @@ async function loadAll(priority: "interactive" | "background") {
     if (r.next_offset === undefined || r.next_offset === null) break;
     offset = Number(r.next_offset);
   }
-  // the snapshot's ranks are the latest round's; drop rows no longer in it
-  dir.list = [];
-  merge(rows);
+  // the snapshot's ranks are the latest round's; drop rows no longer in it (last blocks are kept)
+  merge(rows, true);
   fillLastBlocks();
   dir.loaded = true;
   dir.complete = true;
