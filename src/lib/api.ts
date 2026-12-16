@@ -221,6 +221,9 @@ async function call(s: Service, path: string, body: object, priority: Priority, 
   }
 }
 
+/** 502/503/504: a gateway or backend that is down for the moment (pages retry these on a timer). */
+export const isGatewayError = (e: any) => e instanceof ApiError && (e.status === 502 || e.status === 503 || e.status === 504);
+
 /** POST to the relay (live state). */
 export const relay = (path: string, body: object = {}, priority: Priority = "interactive", signal?: AbortSignal) =>
   call(relaySvc, path, body, priority, signal);
