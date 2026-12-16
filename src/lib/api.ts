@@ -97,6 +97,18 @@ const RETRY: Record<Priority, { server: number[]; network: number[] }> = {
   background: { server: [], network: [] },
   bulk: { server: [], network: [] },
 };
+/**
+ * 502/503/504 from Cloudflare (2026-12-16: ~1 in 4 requests, answered instantly with "error code: 502",
+ * while the rate limit was untouched) usually mean one dead backend; the next request reaches a good one.
+ * So gateway errors are retried quickly at every priority, background polling included.
+ */
+const GATEWAY: Record<Priority, number[]> = {
+  interactive: [200, 500, 1000, 2000],
+  live: [300, 1000],
+  background: [300, 1000],
+  bulk: [300, 1000],
+};
+export const isGatewayError = (e: any) => e instanceof ApiError && (e.status === 502 || e.status === 503 || e.status === 504);
 /** Share of the per-minute budget each priority may use (the rest stays free for higher ones). */
 const SHARE: Record<Priority, number> = { interactive: 1, live: 0.9, background: 0.8, bulk: 0.7 };
 /** Longest wait for budget that is absorbed silently instead of reported. */
@@ -216,6 +228,7 @@ export async function get(path: string, priority: Priority = "interactive", sign
   let server = 0;
   let network = 0;
   let rate = 0;
+  let gateway = 0;
   for (;;) {
     try {
       return await once(path, priority, signal);
@@ -236,7 +249,10 @@ export async function get(path: string, priority: Priority = "interactive", sign
         throw e;
       }
       const status: number | undefined = e?.status;
-      if (status === undefined) {
+      if (isGatewayError(e)) {
+        if (gateway >= GATEWAY[priority].length) throw e;
+        await sleep(GATEWAY[priority][gateway++]);
+      } else if (status === undefined) {
         if (network >= plan.network.length) throw e;
         await sleep(plan.network[network++]);
       } else if (status >= 500) {
