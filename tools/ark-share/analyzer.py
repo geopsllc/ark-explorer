@@ -26,8 +26,8 @@ Method (per delegate)
    looking back at most LOOKBACK_DAYS. The run just before the window is the boundary. Daily
    payouts usually pay for blocks forged before the payout; that lag is the same each run, so
    the intervals still have the right length.
-3. Forged. Count the delegate's blocks per interval (one request each, `meta.totalCount`) times
-   the block reward, plus the fees of the blocks that carried any (`totalFee.from=1`).
+3. Forged. Read the delegate's blocks of the window and add up each one's own reward and fee per
+   interval, so a reward milestone inside the window counts right.
 4. Per-voter ratio, measured between the voter's own payouts:
        ratio = paid after their first payout / (forged between first and last payout * b / V)
    A voter holding b of the delegate's V votes would get F*b/V at a 100% share. In an honest
@@ -391,31 +391,20 @@ def fetch_first_payouts(c: Client, voter, payer, since, n=10):
     return out[:n]
 
 
-def count_blocks(c: Client, pk, t_from, t_to):
-    """Blocks produced in (t_from, t_to] (unix seconds)."""
-    d = c.get(f"/validators/{pk}/blocks?timestamp.from={t_from * 1000 + 1}&timestamp.to={t_to * 1000}&limit=1")
-    return d["meta"]["totalCount"]
-
-
-def fee_blocks(c: Client, pk, t_from, t_to):
-    """[(unix ts, fee)] of blocks in (t_from, t_to] that carried fees (the proposer gets all gas fees)."""
-    return [(unix(b["timestamp"]), int(b["fee"]))
-            for b in c.pages(f"/validators/{pk}/blocks?timestamp.from={t_from * 1000 + 1}"
-                             f"&timestamp.to={t_to * 1000}&fee.from=1", max_pages=20)]
-
-
-def fetch_forged(c: Client, pk, reward, boundaries):
-    """boundaries = [t0, t1, ..., tn] -> forged per interval (ti-1, ti] and in total."""
-    fees = fee_blocks(c, pk, boundaries[0], boundaries[-1])
+def fetch_forged(c: Client, pk, boundaries):
+    """boundaries = [t0, t1, ..., tn] -> forged per interval (ti-1, ti] and in total (unix seconds).
+    Every block is read and counts with its own reward and fee (the proposer gets all gas fees): the
+    reward changes at milestones (0 before block 25,855,083), and rc.10 refuses fee and reward filters."""
+    rows = [(unix(b["timestamp"]), int(b["reward"]), int(b.get("fee") or 0))
+            for b in c.pages(f"/validators/{pk}/blocks?timestamp.from={boundaries[0] * 1000 + 1}"
+                             f"&timestamp.to={boundaries[-1] * 1000}", max_pages=100)]
     per_run = []
     for a, b in zip(boundaries, boundaries[1:]):
-        n = count_blocks(c, pk, a, b)
-        f = sum(fee for ts, fee in fees if a < ts <= b)
-        per_run.append({"from": a, "to": b, "blocks": n, "forged": n * reward + f})
-    fee_total = sum(f for _, f in fees)
-    blocks = sum(p["blocks"] for p in per_run)
-    return {"blocks": blocks, "rewards": blocks * reward, "fees": fee_total,
-            "forged": blocks * reward + fee_total, "per_run": per_run}
+        got = [r + f for ts, r, f in rows if a < ts <= b]
+        per_run.append({"from": a, "to": b, "blocks": len(got), "forged": sum(got)})
+    rewards, fees = sum(r for _, r, _ in rows), sum(f for _, _, f in rows)
+    return {"blocks": len(rows), "rewards": rewards, "fees": fees, "forged": rewards + fees,
+            "per_run": per_run}
 
 
 # --------------------------------------------------------------------------------------------
@@ -1136,7 +1125,7 @@ def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=
             for a, amt in t["payments"]:
                 if a != delegate["address"]:
                     side[a] += amt
-    forged = fetch_forged(c, delegate["publicKey"], reward,
+    forged = fetch_forged(c, delegate["publicKey"],
                           [brun["ts"] - shift] + [r["ts"] - shift for r in win])
     pk, t0, t1 = delegate["publicKey"], brun["ts"] - shift, win[-1]["ts"] - shift
     votes = votes or {}
@@ -1352,8 +1341,8 @@ def main():
     ap.add_argument("--json", help="write full results here")
     ap.add_argument("--page", help="write the explorer page's compact JSON here")
     ap.add_argument("--min-sharing", type=int, default=1,
-                    help="exit 2 without writing --page if fewer sharing delegates are found "
-                         "(an API outage must not replace good data with an empty list)")
+                    help="exit 2 without writing --page if validators failed and fewer "
+                         "sharing ones are found (an API outage must not replace good data with an empty list)")
     args = ap.parse_args()
 
     c = Client(verbose=True)
@@ -1386,15 +1375,21 @@ def main():
         delegates = [d for d in delegates if d["username"] in names]
 
     votes = fetch_recent_votes(c, now)
-    results = []
-    for d in delegates:
+    def measure(d):
         t0 = time.time()
         try:
             r = analyze_delegate(c, d, now, reward, votes)
         except ApiError as e:
             r = {"username": d["username"], "rank": d["rank"], "status": "error", "flags": [str(e)]}
-        results.append(r)
         print(fmt(r), f"({time.time() - t0:.1f}s)", flush=True)
+        return r
+
+    results = [measure(d) for d in delegates]
+    # a validator with an API error would drop off the page until the next crawl: try it once more
+    results = [measure(d) if r["status"] == "error" else r for d, r in zip(delegates, results)]
+    errors = [r for r in results if r["status"] == "error"]
+    for r in errors:      # GitHub shows this on the run
+        print(f"::warning::{r['username']} could not be measured: {r['flags'][0]}", file=sys.stderr)
     print(f"\n{c.requests} requests", file=sys.stderr)
     if args.json:
         with open(args.json, "w") as f:
@@ -1402,7 +1397,8 @@ def main():
     if args.page:
         page = page_json(results, now, reward)
         n = sum(1 for d in page["delegates"] if d["status"] == "sharing")
-        if n < args.min_sharing:
+        # without errors an empty list is the truth (rewards just started, nobody shares yet)
+        if n < args.min_sharing and errors:
             print(f"only {n} sharing delegates found; not writing {args.page}", file=sys.stderr)
             sys.exit(2)
         with open(args.page, "w") as f:

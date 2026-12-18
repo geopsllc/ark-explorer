@@ -68,7 +68,7 @@ jobs:
           # Cloudflare answers a missing file with index.html (200), so only real share data counts
           reuse() {
             curl -sf --max-time 20 -o "$RUNNER_TEMP/live.json" "$live" &&
-              python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["delegates"]' "$RUNNER_TEMP/live.json" 2>/dev/null &&
+              python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d["delegates"], list)' "$RUNNER_TEMP/live.json" 2>/dev/null &&
               mv "$RUNNER_TEMP/live.json" public/shares.json && echo "Reusing $live"
           }
           if [ "$FRESH" != "true" ] && reuse; then exit 0; fi

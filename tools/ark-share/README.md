@@ -18,7 +18,7 @@ python3 analyzer.py --page ../../public/shares.json   # what the page reads
 | Amounts, time | arktoshi (1e8), ARK-epoch seconds | wei (1e18), unix milliseconds |
 | Votes | vote / unvote asset txs | `vote` / `unvote` calls to the consensus contract; a `vote` switches in one tx, so the validator left comes from the wallet's previous vote |
 | Payouts | multipayment txs (type 6) | `pay(address[],uint256[])` calls to the multipayment contract; the memo after the arrays is read like a vendor field |
-| Blocks per interval | `/delegates/{pk}/blocks` | `/validators/{address}/blocks` (`timestamp.from/to` in ms, `fee.from` for fee-carrying blocks) |
+| Blocks per interval | `/delegates/{pk}/blocks` | `/validators/{address}/blocks` (`timestamp.from/to` in ms); every block is read and counts with its own reward and fee |
 | Balance moves | transfers of 500+ ARK (one network-wide scan) | every tx (the testnet has a few a day), plus block rewards and fees for voters that are validators themselves |
 | Validator's self-vote | rare | left out of the split interval by interval when that is clearly rounder: ark-tbw's default (`include_self = false`, `ineligible = "redistribute"`) gives the self-vote's weight to the other voters (method 15; geop5 read 81.9% instead of 80%) |
 | Private pool | fewer than 20 voters, or paying more often than every 6 h | never by voter count; only paying more often than every hour |
@@ -30,7 +30,7 @@ The full method is described in the `analyzer.py` docstring. In short:
 |---|---|---|
 | Payout runs | Groups multipayments sent close together. If payouts are ≥ 6 h apart, pieces up to a quarter of the pool's interval apart are merged (~6 h for daily pools) | Pools that batch 64-recipient multipayments hours apart (hash) |
 | Multipayments first | Public pools pay voters with multipayments. Single transfers count as operator income | A wallet that pays voters with single transfers only is **private** (arkpool, quarkpool) |
-| Forged | Block count per payout interval (`meta.totalCount`) × reward, plus fees of fee-carrying blocks | Missed blocks; fees (~0.1%) |
+| Forged | Each block's own reward and fee, added up per payout interval | Missed blocks; fees; a reward milestone inside the window |
 | Per-voter ratio | paid ÷ (forged × voter weight ÷ total votes), measured between the voter's own payouts | Pools that pay a voter only once a minimum payout is reached |
 | Votes over time | Pools pay by true block weight, so each interval uses the block-weighted average of 1 ÷ votes over the time it was forged (shifted by the payout delay), rebuilt from vote transactions and from transfers of 500+ ARK to or from voters (one network-wide scan); a voter whose balance moved is owed on its balance in each interval | Voters joining or leaving mid-window (a 411k joiner at cams, a 7k move from hash to goose); a voter's deposit with no vote transaction (40.6k ARK into a geops voter read geops at 50.75% and faked an operator-owned wallet) |
 | Cycle | Own blocks between payouts tell a block-count pool (same count each time, kaos 211) from a timer pool (208–214) and a fixed-period pool (hash: pays 211-block chunks from a backlog at drifting times). Fixed-period pools are measured per 211 blocks, not per gap between payouts | hash read 76% instead of 75% |
@@ -56,7 +56,8 @@ when vote weight goes unpaid (caps, minimums, self-votes).
 `ms_api.py` reads the testnet REST API:
 - The REST API enforces no rate limit; it budgets 600 requests a minute anyway.
 - A 429 pauses for `Retry-After` (or 10 s).
-- 10 s timeout. A 500 is retried after 0.3 s and 1 s; a network error after 0.5 s and 1.5 s.
+- 10 s timeout. A 500 is retried after 0.3 s and 1 s; a network error after 0.5 s and 1.5 s; a 502/503/504 for ~30 s.
+  A validator that still fails is tried once more at the end, then named in a warning on the run.
 - Timestamp filters are unix milliseconds. `/blocks?proposer=`, `value.from` and `balance.from`
   above 2^53 don't work, so blocks come from `/validators/{address}/blocks` and big moves from a scan.
 
