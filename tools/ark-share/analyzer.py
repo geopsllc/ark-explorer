@@ -1262,15 +1262,21 @@ def main():
         delegates = [d for d in delegates if d["username"] in names]
 
     votes = fetch_recent_votes(c, now)
-    results = []
-    for d in delegates:
+    def measure(d):
         t0 = time.time()
         try:
             r = analyze_delegate(c, d, now, reward, votes)
         except ApiError as e:
             r = {"username": d["username"], "rank": d["rank"], "status": "error", "flags": [str(e)]}
-        results.append(r)
         print(fmt(r), f"({time.time() - t0:.1f}s)", flush=True)
+        return r
+
+    results = [measure(d) for d in delegates]
+    # a delegate with an API error would drop off the page until the next crawl: try it once more
+    results = [measure(d) if r["status"] == "error" else r for d, r in zip(delegates, results)]
+    errors = [r for r in results if r["status"] == "error"]
+    for r in errors:      # GitHub shows this on the run
+        print(f"::warning::{r['username']} could not be measured: {r['flags'][0]}", file=sys.stderr)
     print(f"\n{c.requests} requests", file=sys.stderr)
     if args.json:
         with open(args.json, "w") as f:

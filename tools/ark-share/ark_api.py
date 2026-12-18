@@ -8,6 +8,7 @@
 - Overload returns 500 after ~3.2 s: retried after 0.3 s and 1 s. Network errors after 0.5 s and 1.5 s.
 - Newest-first pages deeper than ~20k rows fail: deep pages are read oldest-first (not needed here:
   we only read recent history).
+- 502/503/504 from the gateway (about 1 in 4 api.ark.io requests on 2026-12-16): retried for ~30 s.
 """
 import json, socket, sys, time, urllib.error, urllib.request
 
@@ -18,6 +19,8 @@ CONNECT_TIMEOUT = 5
 TOTAL_TIMEOUT = 10
 SERVER_RETRY = [0.3, 1.0]
 NETWORK_RETRY = [0.5, 1.5]
+GATEWAY = (502, 503, 504)
+GATEWAY_RETRY = [0.5, 1, 2, 4, 8, 15]   # a bad spell refuses many requests in a row, each at once
 PROBE = 10.0
 
 
@@ -59,7 +62,7 @@ class Client:
             return json.load(r)
 
     def get(self, path):
-        srv, net = list(SERVER_RETRY), list(NETWORK_RETRY)
+        srv, net, gw = list(SERVER_RETRY), list(NETWORK_RETRY), list(GATEWAY_RETRY)
         while True:
             try:
                 return self._once(path)
@@ -71,7 +74,10 @@ class Client:
                         print(f"  [rate] 429, pausing {wait:.0f}s", file=sys.stderr)
                     self.paused_until = time.time() + wait
                     continue
-                if e.code >= 500 and srv:
+                if e.code in GATEWAY and gw:
+                    time.sleep(gw.pop(0))
+                    continue
+                if e.code >= 500 and e.code not in GATEWAY and srv:
                     time.sleep(srv.pop(0))
                     continue
                 raise ApiError(f"{e.code} {path}") from e

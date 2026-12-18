@@ -41,7 +41,8 @@ when vote weight goes unpaid (caps, minimums, self-votes).
 `ark_api.py` follows the limits measured for ark-wallet / ark-explorer:
 - 200 requests per fixed 60 s window per IP; it budgets 180 of them.
 - A 429 pauses for `Retry-After` (or 10 s).
-- 10 s timeout. A 500 is retried after 0.3 s and 1 s; a network error after 0.5 s and 1.5 s.
+- 10 s timeout. A 500 is retried after 0.3 s and 1 s; a network error after 0.5 s and 1.5 s; a 502/503/504 for ~30 s.
+  A delegate that still fails is tried once more at the end, then named in a warning on the run.
 - Timestamp filters use ARK-epoch seconds (unix − 1490101200).
 
 ## Limits
