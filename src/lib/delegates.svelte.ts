@@ -11,12 +11,13 @@
  * - Missed blocks: the API has no missed-block data, so it is derived from block timestamps: a
  *   gap between two consecutive blocks means the slots in between were missed, and the forging
  *   order says by whom. The last MISSED_WINDOW_HOURS (24) are scanned once, then kept current from
- *   live blocks and cached, so a returning visitor only scans what is new. `/blocks` list queries
- *   are throttled to ~1 per 25 s (see src/lib/api.ts), so the window is read per delegate instead
- *   (`/delegates/{pk}/blocks`, not limited: ~3 pages per active delegate for 24 h, bulk priority);
- *   the top of the window and short catch-ups come from the live window or by height.
+ *   live blocks and cached, so a returning visitor only scans what is new. The window is read in
+ *   height ranges of 100 blocks (108 requests for 24 h, bulk priority), and every range is kept as
+ *   it comes, so a refused request (other apps share the IP's 200/min) only pauses the scan. Should
+ *   ranges be limited again (see `rangeWait` in src/lib/api.ts), it is read per delegate instead
+ *   (`/delegates/{pk}/blocks`, ~3 pages each).
  */
-import { get } from "./api";
+import { get, rangeWait, RateLimitError } from "./api";
 import { blockAt, blocksByForgers, blocksRange } from "./blocks";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
 import { chain, guessOrder, knownOrder, roundOf, roundOrder, slotAt, slotOf } from "./chain";
@@ -356,6 +357,30 @@ async function windowPoints(from: number, to: number): Promise<Point[]> {
   return out.reverse().map(toPoint);
 }
 
+/** Height ranges of 100 read at once while filling back. */
+const FILL_PARALLEL = 3;
+/**
+ * The next blocks below `lo` (down to `from`), oldest first: FILL_PARALLEL ranges at once. A range
+ * that fails costs only itself and the ones below it: the contiguous run that ends at lo - 1 is
+ * returned, and the scan goes on from there. Throws if there is none.
+ */
+async function rangesBelow(lo: number, from: number): Promise<Point[]> {
+  const jobs: Promise<Point[]>[] = [];
+  for (let top = lo - 1; top >= from && jobs.length < FILL_PARALLEL; top -= 100) jobs.push(rangeAsc(Math.max(from, top - 99), top));
+  const out: Point[] = []; // newest first
+  for (const [i, r] of (await Promise.allSettled(jobs)).entries()) {
+    if (r.status === "rejected") {
+      if (i === 0) throw r.reason;
+      break;
+    }
+    for (const p of r.value.reverse()) {
+      if (p.height !== lo - 1 - out.length) return out.reverse();
+      out.push(p);
+    }
+  }
+  return out.reverse();
+}
+
 let scanning = false;
 // Every change to the scan runs through this queue, one at a time: live blocks, catch-up after a
 // gap and the backward fill all move scan.hi / scan.lo, so they must never interleave.
@@ -427,9 +452,15 @@ async function fillBack() {
         const lo = scan.lo;
         // the rest of the window holds at most one block per slot
         const need = scan.loSlot - (slotAt(nowMs()) - windowSlots());
-        let pts = await windowPoints(Math.max(1, lo - need), lo - 1);
-        // per-delegate reading left a hole right below the scan: one list query (waits for the lane)
-        if (!pts.length) pts = await rangeAsc(Math.max(1, lo - 100), lo - 1);
+        let pts: Point[];
+        if (rangeWait() === 0) {
+          pts = await rangesBelow(lo, Math.max(1, lo - need));
+        } else {
+          // ranges are limited (again): per delegate, then one list query if that left a hole
+          // right below the scan (waits for the lane)
+          pts = await windowPoints(Math.max(1, lo - need), lo - 1);
+          if (!pts.length) pts = await rangeAsc(Math.max(1, lo - 100), lo - 1);
+        }
         if (!pts.length) break;
         // applied 100 blocks at a time, newest first: `guessOrder` works from the last few rounds
         // seen (roundSeen keeps 12), so a whole day at once would leave every older gap to a fetch
@@ -445,8 +476,9 @@ async function fillBack() {
           });
           if (gone) break;
         }
-      } catch {
-        await new Promise((r) => setTimeout(r, 5000));
+      } catch (e) {
+        // what was read so far is kept, so this only pauses the scan
+        await pause(e instanceof RateLimitError ? Math.max(5000, e.seconds * 1000) : 5000);
       }
     }
   } finally {
