@@ -18,7 +18,7 @@
  */
 import { get } from "./api";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
-import { chain, roundOf, roundOrder } from "./chain";
+import { chain, onRoundsChanged, roundOf, roundOrder } from "./chain";
 import { healthFromStreak, missedBefore } from "./roundview";
 import { live, nowMs, onNewBlocks } from "./live.svelte";
 import { load, save } from "./storage";
@@ -380,6 +380,22 @@ export async function startMissedScan() {
     return;
   }
 
+  // the round boundaries turned out different: misses counted from that block on were put on the
+  // wrong validators, so those blocks are scanned again
+  onRoundsChanged((from) => {
+    void enqueue(async () => {
+      if (!scan || scan.hi < from) return;
+      missed.current = false;
+      if (scan.lo >= from) {
+        if (!(await freshScan())) return;
+        void fillBack();
+      } else {
+        scan.events = scan.events.filter((e) => e.height < from);
+        scan.hi = from - 1;
+        await catchUp();
+      }
+    });
+  });
   // live blocks extend the top; a gap (or a resync that skipped announcing blocks) is filled first
   onNewBlocks((blocks) => {
     const pts = blocks.map(toPoint);

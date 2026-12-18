@@ -9,8 +9,7 @@
   import Pager from "../components/Pager.svelte";
   import TxTable from "../components/TxTable.svelte";
   import { ApiError, get, pagedNewestFirst } from "../lib/api";
-  import { chain } from "../lib/chain";
-  import { live, onNewBlocks } from "../lib/live.svelte";
+  import { live, onNewBlocks, roundValidators } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { delegateByPk, forgingHealth, missed, missedCount, missedSinceLastBlock } from "../lib/delegates.svelte";
   import { route, setQuery } from "../lib/router.svelte";
@@ -134,7 +133,7 @@
   onDestroy(off);
 
   const pages = $derived(Math.max(1, Math.ceil((totals[tab] ?? 0) / SIZE)));
-  const isActive = $derived(!!delegate && !delegate.isResigned && delegate.rank > 0 && delegate.rank <= chain.activeDelegates);
+  const isActive = $derived(!!delegate && !delegate.isResigned && delegate.rank > 0 && delegate.rank <= roundValidators());
   const healthMissed = $derived(delegate ? (void missed.lastMissed, missedSinceLastBlock(delegate)) : 0);
   const healthState = $derived(delegate ? (void missed.lastMissed, forgingHealth(delegate)) : "forging");
   const tabs = $derived([

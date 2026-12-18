@@ -9,7 +9,7 @@
   import { loader } from "../lib/loader.svelte";
   import { formatDate, formatInt, ago } from "../lib/format";
   import { inBlock } from "../lib/txinfo";
-  import { roundOf, roundOrder } from "../lib/chain";
+  import { initChain, roundOf, roundOrder } from "../lib/chain";
   import { mapBlock, mapTx } from "../lib/ms";
   import { missedBefore } from "../lib/roundview";
   import type { Transaction } from "../lib/types";
@@ -20,7 +20,7 @@
     const block = mapBlock((await get(`/blocks/${id}`, "interactive", signal)).data);
     let txs: Transaction[] = [];
     // who missed before this block: the proposers of its earlier consensus rounds
-    const missedBy = block.round ? roundOrder(roundOf(block.height)).then((list) => missedBefore(list, { height: block.height, id: block.id, proposer: block.generator.address, round: block.round })).catch(() => [] as string[]) : Promise.resolve([] as string[]);
+    const missedBy = block.round ? initChain().then(() => roundOrder(roundOf(block.height))).then((list) => missedBefore(list, { height: block.height, id: block.id, proposer: block.generator.address, round: block.round })).catch(() => [] as string[]) : Promise.resolve([] as string[]);
     if (block.transactions) {
       for (let page = 1; page <= 3 && txs.length < block.transactions; page++) {
         const body = await get(`/blocks/${block.id}/transactions?fullReceipt=true&page=${page}&limit=100`, "interactive", signal);

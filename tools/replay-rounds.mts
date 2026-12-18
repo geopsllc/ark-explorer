@@ -4,14 +4,16 @@
  *  - every block lands on a turn whose proposer (by the calibrated order) is the block's proposer;
  *  - the Forging View's missed turns are exactly the misses the blocks record (sum of block.round),
  *    by the same validators that missedBefore() names (which the missed-block scan uses);
- *  - a complete round has R blocks and R + misses + skipped rows (R = roundValidators, 51 since rc.10);
+ *  - a complete round has R blocks and R + misses + skipped rows ;
  *  - a block known only by its proposer (JSON-RPC, before REST has it) gets its consensus round
  *    right from the order (inferRound), except right after a re-proposal.
+ *  - the round sizes found from the chain's round records put every recorded round in its place.
  * Plus synthetic rounds for the edge cases (misses at the start, extra turns, a re-proposal).
  *
- *   npm run test:rounds [rounds=20]
+ *   npm run test:rounds [rounds=20] [last round]
  */
 import { addBlock, buildRound, inferRound, missedBefore, roundSlots, validatorStatus, type RoundBlock } from "../src/lib/roundview.ts";
+import { changedFrom, findSegments, roundOfHeight, roundSizeOf, roundStartHeight, type RoundRecord, type Segment } from "../src/lib/rounds.ts";
 
 const API = "https://testnet.mainsailhq.com/api";
 const get = async (p: string) => {
@@ -19,7 +21,8 @@ const get = async (p: string) => {
   if (!r.ok) throw new Error(`${p}: ${r.status}`);
   return r.json();
 };
-const N = Number((await get("/node/configuration")).data.constants.roundValidators);
+const config = (await get("/node/configuration")).data.constants;
+let N = Number(config.roundValidators);
 
 let failures = 0;
 const check = (ok: boolean, msg: string) => {
@@ -59,19 +62,48 @@ const check = (ok: boolean, msg: string) => {
   check(v7?.kind === "missed" && v7.misses >= 2, `synthetic v7 status ${JSON.stringify(v7)}`);
 }
 
+// ---------- round sizes ----------
+for (const truth of [
+  [{ round: 1, height: 101, size: 51 }],
+  [{ round: 1, height: 101, size: 51 }, { round: 601, height: 101 + 600 * 51, size: 53 }],
+  [{ round: 1, height: 101, size: 51 }, { round: 40, height: 101 + 39 * 51, size: 53 }, { round: 41, height: 101 + 39 * 51 + 53, size: 51 }],
+] as Segment[][]) {
+  const rec = (n: number): RoundRecord => ({ round: n, height: roundStartHeight(truth, n), size: roundSizeOf(truth, n) });
+  for (const last of [truth.at(-1)!.round, truth.at(-1)!.round + 1, 700])
+    for (const hints of [[], [truth.at(-1)!.height], [12345]]) {
+      const got = await findSegments(rec(last), async (n) => rec(n), 101, hints);
+      check(changedFrom(got, truth) === null, `sizes: ${JSON.stringify(got)} != ${JSON.stringify(truth)}`);
+    }
+  for (let n = 1; n < 700; n++) {
+    const r = rec(n);
+    check(roundOfHeight(truth, r.height) === n && roundOfHeight(truth, r.height + r.size - 1) === n, `sizes: round ${n} boundaries`);
+  }
+}
+
 // ---------- recorded rounds ----------
 const count = Number(process.argv[2] ?? 20);
 const first = Number((await get("/blocks?limit=1&orderBy=number:asc")).data[0].number);
 const tip = Number((await get("/blockchain")).data.block.number);
-const roundOf = (h: number) => Math.floor((h - first - 1) / N) + 1;
-const roundStart = (r: number) => first + 1 + (r - 1) * N;
-const last = roundOf(tip);
+const record = (r: any): RoundRecord => ({ round: Number(r.round), height: Number(r.roundHeight), size: r.validators.length });
+let reads = 0;
+const read = async (n: number) => (reads++, record((await get(`/rounds/${n}`)).data));
+const newest = record((await get("/rounds?limit=1")).data[0]);
+const segs = await findSegments(newest, read, first + 1, [Number(config.height)]);
+console.log(`round sizes (${reads} reads): ${segs.map((s) => `${s.size} from round ${s.round} (block ${s.height})`).join(", ")}`);
+check(changedFrom(segs, await findSegments(newest, read, first + 1)) === null, "sizes: the search without a hint disagrees");
+for (let p = 1; (p - 1) * 100 < newest.round; p++)
+  for (const r of ((await get(`/rounds?limit=100&page=${p}`)).data as any[]).map(record))
+    check(roundStartHeight(segs, r.round) === r.height && roundSizeOf(segs, r.round) === r.size, `round ${r.round} is not at ${r.height} with ${r.size}`);
+const roundOf = (h: number) => roundOfHeight(segs, h);
+const roundStart = (r: number) => roundStartHeight(segs, r);
+const last = Math.min(roundOf(tip), Number(process.argv[3] ?? Infinity));
 let totalMisses = 0;
 let totalSkipped = 0;
 let inferred = 0;
 let replayed = 0;
 for (let r = last; r > last - count && r > 0; r--) {
   const start = roundStart(r);
+  N = roundSizeOf(segs, r);
   const end = Math.min(start + N - 1, tip);
   const list = (await get(`/rounds/${r}`)).data.validators as string[];
   const raw: any[] = [];

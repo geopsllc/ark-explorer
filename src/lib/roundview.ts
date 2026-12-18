@@ -5,7 +5,7 @@
  * Mainsail has no time slots: a "slot" here is one proposal turn (one consensus round of one
  * block number), numbered from 0 at the round's first block number. Turn s belongs to
  * order[s % R]. Mainsail rules (see chain.ts):
- * - a round is R (roundValidators, 51) BLOCKS; a block proposed in consensus round r used turns s…s+r of its block
+ * - a round is R (roundValidators, 53) BLOCKS; a block proposed in consensus round r used turns s…s+r of its block
  *   number, and the proposers of turns s…s+r-1 missed;
  * - so every miss pushes the rotation on by one turn: validators from the start of the order get
  *   extra turns (a down validator can get several and miss them all) until the round has its R

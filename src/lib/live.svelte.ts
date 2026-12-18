@@ -23,7 +23,7 @@
  */
 import { ApiError, get, RateLimitError, rpc } from "./api";
 import { STORE } from "./site";
-import { chain, initChain, roundArrivalMs, roundGraceMs, roundOf, roundOrder, roundStart } from "./chain";
+import { chain, checkRounds, initChain, onRoundsChanged, roundArrivalMs, roundGraceMs, roundOf, roundOrder, roundSize, roundStart } from "./chain";
 import { checksum, CONSENSUS, mapBlock, mapTx } from "./ms";
 import { addBlock, buildRound, cloneRound, inferRound, type RoundBlock, type RoundInfo } from "./roundview";
 import { load, remove, save } from "./storage";
@@ -196,7 +196,7 @@ let restRound: RoundInfo | null = null;
 function showRound() {
   if (!restRound) return;
   const r = cloneRound(restRound);
-  for (let h = r.startHeight + r.count; r.count < chain.activeDelegates && roundOf(h) === r.number; h++) {
+  for (let h = r.startHeight + r.count; r.count < r.order.length && roundOf(h) === r.number; h++) {
     const hd = heads.get(h);
     if (!hd) break;
     addBlock(r, { height: h, id: hd.hash, proposer: hd.proposer, round: firstRound(r, hd.proposer) });
@@ -216,6 +216,19 @@ function firstRound(r: RoundInfo, proposer: string): number {
   return k >= 0 && k <= 6 ? k : 0;
 }
 
+/** Validators per round now; reactive, so pages follow a milestone that changes it. */
+export const roundValidators = () => live.round?.order.length ?? chain.activeDelegates;
+
+// the round boundaries turned out different (a milestone changed the round size): a round built on
+// the old ones is dropped and built again
+onRoundsChanged(() => {
+  const r = restRound;
+  if (r && (r.startHeight !== roundStart(r.number) || r.order.length !== roundSize(r.number))) restRound = live.round = null;
+  for (const k of [...rawOrders.keys()]) if (rawOrders.get(k)!.length !== roundSize(k)) rawOrders.delete(k);
+  predicted = 0;
+  setTimeout(() => syncRound().catch(() => {}), 0);
+});
+
 /** Make `live.round` describe the round of the next block (after the head). */
 let roundLoading: Promise<void> | null = null;
 async function syncRound(): Promise<void> {
@@ -228,7 +241,12 @@ async function syncRound(): Promise<void> {
   roundLoading = (async () => {
     try {
       const list = await roundOrder(next, "interactive");
-      // the round's REST blocks up to the tip (at most 52)
+      // the boundaries changed while reading it: start over
+      if (roundStart(next) !== start || list.length !== roundSize(next)) {
+        void checkRounds();
+        return;
+      }
+      // the round's REST blocks up to the tip
       let blocks = live.blocks.filter((b) => b.height >= start);
       const tipNow = live.tip?.height ?? tip.height;
       if (tipNow >= start && blocks.length < tipNow - start + 1) {
@@ -241,6 +259,8 @@ async function syncRound(): Promise<void> {
       if (!restRound || restRound.number <= next) restRound = r;
       recordRawOrder(next);
     } catch {
+      // REST is well into this round but does not know it: the round numbers are off
+      if ((live.tip?.height ?? 0) >= start + 2) void checkRounds();
       // the next round's order is not out yet (REST has it ~1 block later): work it out from the
       // consensus contract, else keep showing the last round
       if (await predictRound(next).catch(() => false)) return;
@@ -289,7 +309,7 @@ function recordRawOrder(round: number) {
   rawPending.add(round);
   contractOrder()
     .then((list) => {
-      if (list.length === chain.activeDelegates) rawOrders.set(round, list);
+      if (list.length === roundSize(round)) rawOrders.set(round, list);
       for (const k of rawOrders.keys()) if (k < round - 2) rawOrders.delete(k);
     })
     .catch(() => {})
@@ -300,23 +320,24 @@ function recordRawOrder(round: number) {
  * Round `next` from the contract, rotated to the turn its first block will be proposed on: the
  * previous round's rotation (where its turn 0 sits in its contract list) plus the turns it used
  * (blocks, misses and re-proposals: totalRound grows by the same). The first block re-anchors the
- * rotation, and REST's order replaces this once it is out.
+ * rotation, and REST's order replaces this once it is out. When the round size changes the turns
+ * cannot be carried over (totalRound is only known modulo the old size), so REST's order is awaited.
  */
 async function predictRound(next: number): Promise<boolean> {
-  const n = chain.activeDelegates;
   const prev = live.round;
   const prevRaw = rawOrders.get(next - 1);
-  if (!prev || prev.number !== next - 1 || prev.count < n || !prevRaw) return false;
+  if (!prev || prev.number !== next - 1 || prev.count < prev.order.length || !prevRaw) return false;
+  const n = prevRaw.length;
   const t0 = prevRaw.indexOf(prev.order[0].toLowerCase());
   if (t0 < 0) return false;
   let raw = rawOrders.get(next);
   for (let tries = 0; !raw && tries < 5; tries++) {
     const list = await contractOrder();
     // a node a block behind still has the previous round's list
-    if (list.length === n && list.some((a, i) => a !== prevRaw[i])) raw = list;
+    if (list.length && list.some((a, i) => a !== prevRaw[i])) raw = list;
     else await new Promise((r) => setTimeout(r, 1000));
   }
-  if (!raw || (restRound && restRound.number >= next)) return false;
+  if (raw?.length !== n || (restRound && restRound.number >= next)) return false;
   rawOrders.set(next, raw);
   const t = (t0 + prev.nextSlot) % n;
   const order = raw.map((_, i) => checksum(raw![(t + i) % n]));
@@ -328,6 +349,7 @@ async function predictRound(next: number): Promise<boolean> {
 
 // ---------- initial load / resync ----------
 async function resync(priority: "interactive" | "live" = "interactive") {
+  if (chain.genesis) void checkRounds(); // back after a while: the round size may have changed
   await initChain(priority);
   const body = await get("/blockchain", priority);
   const h: number = Number(body.data.block.number);

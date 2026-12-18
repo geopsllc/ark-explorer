@@ -2,10 +2,13 @@
  * Round and proposer math for Mainsail (ARK's BFT chain), matching the node
  * (ArkEcosystem/mainsail: blockchain-utils round-calculator + proposer-calculator, validator-set):
  *
- * - A round is `roundValidators` (R: 51 on the rc.10 testnet, read from /node/configuration)
- *   BLOCKS. Round 1 starts at the block after genesis, so round(height) = floor((height - genesis
- *   - 1) / R) + 1. The testnet's genesis is the ARK devnet snapshot it started from, so it is read
- *   from the API (the first block).
+ * - A round is `roundValidators` (R) BLOCKS. Round 1 starts at the block after genesis. The
+ *   testnet's genesis is the ARK devnet snapshot it started from, so it is read from the API (the
+ *   first block).
+ * - A milestone can change R (rc.10 testnet: 51, then 53 from round 601), so rounds are counted in
+ *   segments of one size each (rounds.ts), worked out from the API's round records. Every new round
+ *   read from the API is checked against them; when one does not fit, they are worked out again and
+ *   everything that depends on them follows, without a reload (onRoundsChanged).
  * - Each block number is decided by consensus rounds 0, 1, 2…; the proposer of consensus round r
  *   is roundValidators[(totalRound + r) % R], where totalRound grows by (commit round + 1) with
  *   every block. A block's `round` is the consensus round it was proposed in, so `round` > 0
@@ -14,7 +17,7 @@
  * - The API stores each round's validators in proposal order (`/rounds/{n}`). Some stored rounds
  *   start at another point of the rotation, so the order is calibrated from real proposers
  *   (roundview.ts) instead of trusted as is.
- * - The testnet gets hard-reset (rc.10 on 2026-12-15: new genesis, 53 → 51 validators). The
+ * - The testnet gets hard-reset (rc.10 on 2026-12-15: new genesis). The
  *   chain is remembered by its genesis block hash; when that changes, every cached thing from the
  *   old chain (rounds, validators, missed scan) is dropped and the page reloads.
  */
@@ -22,18 +25,22 @@ import type { Priority } from "./api";
 import { get } from "./api";
 import { load, save } from "./storage";
 import { STORE } from "./site";
+import { changedFrom, findSegments, matches, roundOfHeight, roundSizeOf, roundStartHeight, type RoundRecord, type Segment } from "./rounds";
 
-/** Mainsail testnet constants (/node/configuration: blockTime 8000, roundValidators 51 since rc.10). */
 export const chain = {
   blocktime: 8,
-  /** validators per round (set by initChain) */
-  activeDelegates: 51,
+  /** validators per round, in the newest rounds */
+  activeDelegates: 53,
   /** height of the genesis block (set by initChain) */
   genesis: 0,
-} as const as { blocktime: number; activeDelegates: number; genesis: number };
+  /** runs of rounds of one size, oldest first (set by initChain) */
+  segments: [] as Segment[],
+};
 
-export const roundOf = (height: number) => Math.floor((height - chain.genesis - 1) / chain.activeDelegates) + 1;
-export const roundStart = (round: number) => chain.genesis + 1 + (round - 1) * chain.activeDelegates;
+export const roundOf = (height: number) => roundOfHeight(chain.segments, height);
+export const roundStart = (round: number) => roundStartHeight(chain.segments, round);
+/** Validators (and blocks) of `round`. */
+export const roundSize = (round: number) => roundSizeOf(chain.segments, round);
 
 /**
  * When a block proposed in consensus round r is timestamped, measured from the previous block's
@@ -50,7 +57,7 @@ export const roundArrivalMs = (r: number) => 8000 + 8600 * r + 2000 * r * Math.m
 export const roundGraceMs = (r: number) => (r === 0 ? 3500 : 4000);
 
 const chainKey = `${STORE}:chain`;
-type ChainId = { genesis: number; hash: string; rounds: number };
+type ChainId = { genesis: number; hash: string; segments: Segment[] };
 
 /** Drop everything cached for this explorer (another chain's rounds, validators, scans). */
 function forgetChain() {
@@ -59,49 +66,105 @@ function forgetChain() {
   } catch {}
 }
 
-// Before anything reads a cache: caches written before the chain was recorded (rc.9 and earlier)
-// belong to an older chain.
-if (!load<ChainId>(chainKey)) forgetChain();
+// Before anything reads a cache: caches written before the segments were recorded belong to an
+// older chain, or counted misses with the wrong rounds after the 51 → 53 change.
+if (!load<ChainId>(chainKey)?.segments?.length) forgetChain();
 
-async function readChain(priority: Priority): Promise<ChainId> {
-  const [first, config] = await Promise.all([get("/blocks?limit=1&orderBy=number:asc", priority), get("/node/configuration", priority)]);
-  const b = Array.isArray(first.data) ? first.data[0] : first.data;
-  const genesis = Number(b?.number);
-  const rounds = Number(config.data?.constants?.roundValidators);
-  if (!genesis || !b?.hash || !rounds) throw new Error("Could not read the chain");
-  return { genesis, hash: String(b.hash), rounds };
+const toRecord = (r: any): RoundRecord => ({ round: Number(r.round), height: Number(r.roundHeight), size: (r.validators ?? []).length });
+
+async function latestRecord(priority: Priority): Promise<RoundRecord | null> {
+  const r = (await get("/rounds?limit=1", priority)).data?.[0];
+  return r ? toRecord(r) : null;
+}
+function segmentsFrom(latest: RoundRecord, genesis: number, hints: number[], priority: Priority) {
+  return findSegments(latest, async (n) => toRecord((await get(`/rounds/${n}`, priority)).data), genesis + 1, hints);
 }
 
+/** Genesis and segments; `known` (the cached chain) is kept while the newest round still fits it. */
+async function readChain(priority: Priority, known?: ChainId): Promise<ChainId> {
+  const [first, config, latest] = await Promise.all([
+    get("/blocks?limit=1&orderBy=number:asc", priority),
+    get("/node/configuration", priority),
+    latestRecord(priority),
+  ]);
+  const b = Array.isArray(first.data) ? first.data[0] : first.data;
+  const genesis = Number(b?.number);
+  const size = Number(config.data?.constants?.roundValidators);
+  if (!genesis || !b?.hash) throw new Error("Could not read the chain");
+  const id = { genesis, hash: String(b.hash) };
+  if (known && known.hash === id.hash && latest && matches(known.segments, latest)) return { ...id, segments: known.segments };
+  if (latest) return { ...id, segments: await segmentsFrom(latest, genesis, [Number(config.data?.constants?.height)], priority) };
+  if (!size) throw new Error("Could not read the chain");
+  return { ...id, segments: [{ round: 1, height: genesis + 1, size }] }; // no round yet
+}
+
+let chainHash = "";
 function apply(id: ChainId) {
+  chainHash = id.hash;
   chain.genesis = id.genesis;
-  chain.activeDelegates = id.rounds;
+  chain.segments = id.segments;
+  chain.activeDelegates = id.segments.at(-1)!.size;
+}
+
+const roundListeners = new Set<(fromHeight: number) => void>();
+/** Called when the round boundaries turn out different, with the first block whose round changed. */
+export function onRoundsChanged(fn: (fromHeight: number) => void) {
+  roundListeners.add(fn);
+}
+
+function changeSegments(id: ChainId) {
+  const from = changedFrom(chain.segments, id.segments);
+  if (from === null) return;
+  apply(id);
+  save(chainKey, id);
+  for (const fn of roundListeners) fn(from);
+}
+
+let checking: Promise<void> | null = null;
+let lastCheck = 0;
+const CHECK_GAP_MS = 5_000;
+/**
+ * Check the segments against the newest round and work them out again if it does not fit (a
+ * milestone changed the round size). At most every 5 s; one request when all is well.
+ */
+export function checkRounds(priority: Priority = "background"): Promise<void> {
+  if (checking) return checking;
+  if (!chain.genesis || Date.now() - lastCheck < CHECK_GAP_MS) return Promise.resolve();
+  lastCheck = Date.now();
+  checking = (async () => {
+    const latest = await latestRecord(priority);
+    if (!latest || matches(chain.segments, latest)) return;
+    const size = latest.size;
+    // most likely the size changed at the newest round itself
+    const segments = await segmentsFrom(latest, chain.genesis, [latest.height, latest.height - size, ...chain.segments.map((s) => s.height)], priority);
+    changeSegments({ genesis: chain.genesis, hash: chainHash, segments });
+  })()
+    .catch(() => {})
+    .finally(() => (checking = null));
+  return checking;
 }
 
 let initing: Promise<void> | null = null;
 let checked = false;
 /**
- * Read the genesis block and round size. Cached, so the page starts at once; the cached chain is
- * then checked in the background, and a reset testnet (another genesis) clears the caches and
- * reloads the page.
+ * Read the genesis block and the round sizes. Cached, so the page starts at once; the cached chain
+ * is then checked in the background: a reset testnet (another genesis) clears the caches and
+ * reloads the page, other round sizes are taken over on the fly.
  */
 export function initChain(priority: Priority = "interactive"): Promise<void> {
   if (chain.genesis) return Promise.resolve();
   const cached = load<ChainId>(chainKey);
-  if (cached?.genesis && cached.rounds) {
+  if (cached?.genesis && cached.segments?.length) {
     apply(cached);
     if (!checked) {
       checked = true;
-      readChain("background")
+      readChain("background", cached)
         .then((id) => {
           if (id.hash !== cached.hash || id.genesis !== cached.genesis) {
             forgetChain();
             save(chainKey, id);
             location.reload();
-          } else if (id.rounds !== cached.rounds) {
-            // a milestone changed the round size: keep the chain, recompute rounds on reload
-            save(chainKey, id);
-            location.reload();
-          }
+          } else changeSegments(id);
         })
         .catch(() => (checked = false));
     }
@@ -145,19 +208,21 @@ export function roundOrder(round: number, priority: Priority = "interactive", la
     orderCache.set(round, p);
     return p;
   }
-  const one = () =>
-    get(`/rounds/${round}`, priority).then((body) => {
-      const list = (body.data?.validators ?? []) as string[];
-      if (list.length !== chain.activeDelegates) throw new Error(`Round ${round} is not available yet`);
-      return list;
-    });
+  const one = async () => {
+    const { data } = await get(`/rounds/${round}`, priority);
+    const list = (data?.validators ?? []) as string[];
+    if (!list.length) throw new Error(`Round ${round} is not available yet`);
+    // another size or first block than expected: a milestone changed the round size
+    if (!matches(chain.segments, toRecord(data))) await checkRounds(priority);
+    return list;
+  };
   const p = (async () => {
     if (latest > round + 1) {
       // newest first, 100 per page
       const page = Math.floor((latest - round) / 100) + 1;
       const body = await get(`/rounds?limit=100&page=${page}`, priority);
       const rows = (body.data ?? []) as { round: string; validators: string[] }[];
-      remember(rows.filter((r) => r.validators?.length === chain.activeDelegates).map((r) => [Number(r.round), r.validators]));
+      remember(rows.filter((r) => r.validators?.length).map((r) => [Number(r.round), r.validators]));
       const found = rows.find((r) => Number(r.round) === round);
       if (found) return found.validators;
     }

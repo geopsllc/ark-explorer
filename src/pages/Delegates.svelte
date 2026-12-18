@@ -1,8 +1,7 @@
 <script lang="ts">
   import Sym from "../components/Sym.svelte";
   import { SYMBOL } from "../lib/site";
-  import { chain } from "../lib/chain";
-  import { currentSlot, live, slotStartMs as turnStartMs } from "../lib/live.svelte";
+  import { currentSlot, live, roundValidators, slotStartMs as turnStartMs } from "../lib/live.svelte";
   import { dir, forgingHealth, missed, missedCount } from "../lib/delegates.svelte";
   import { ago, agoShort, arkCompact, countdown, formatInt } from "../lib/format";
   import { untrack } from "svelte";
@@ -18,7 +17,7 @@
   let page = $state(1);
   const PAGE = 50;
 
-  const n = $derived(chain.activeDelegates);
+  const n = $derived(roundValidators());
   const active = $derived(dir.list.filter((d) => !d.isResigned && d.rank > 0 && d.rank <= n));
   const standby = $derived(dir.list.filter((d) => !d.isResigned && !(d.rank > 0 && d.rank <= n)));
   const resigned = $derived(dir.list.filter((d) => d.isResigned));
