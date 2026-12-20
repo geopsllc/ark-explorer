@@ -205,20 +205,26 @@
   });
   onDestroy(off);
 
-  // votes moved (the directory re-reads them when a vote lands): bring this page along
+  // votes moved: the total follows the directory; the voters are read again (no request unless the voters tab is open, then one at most every 30 s)
   let seenVotes: string | undefined;
+  let votersAt = 0;
+  let votersTimer: ReturnType<typeof setTimeout> | undefined;
+  function refreshVoters() {
+    votersTimer = undefined;
+    votersAt = Date.now();
+    if (document.hidden || !address) return;
+    if (tab === "voters") list.run(true);
+    else delete totals.voters; // the directory's count follows the votes
+  }
   $effect(() => {
     const v = delegate?.votes;
     untrack(() => {
       if (v === undefined || v === seenVotes) return;
-      if (seenVotes !== undefined) {
-        w.run(true);
-        if (tab === "voters") list.run(true);
-        loadCounts(address, !!del).catch(() => {});
-      }
+      if (seenVotes !== undefined) votersTimer ??= setTimeout(refreshVoters, Math.max(0, votersAt + 30_000 - Date.now()));
       seenVotes = v;
     });
   });
+  onDestroy(() => clearTimeout(votersTimer));
 
   const pages = $derived(Math.max(1, Math.ceil((totals[tab] ?? 0) / SIZE)));
   const isActive = $derived(!!delegate && !delegate.isResigned && delegate.rank > 0 && delegate.rank <= chain.activeDelegates);

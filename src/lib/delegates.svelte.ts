@@ -33,9 +33,9 @@ import { firstLoad, live, nowMs, onNewBlocks } from "./live.svelte";
 import { startUsernames, usernameOf } from "./usernames.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
-import { mapSnapshotValidator, mapSummary, mapTx } from "./ice";
-import type { Delegate, Transaction } from "./types";
-import { txVotes } from "./txinfo";
+import { mapSnapshotValidator, mapSummary } from "./ice";
+import type { Delegate } from "./types";
+import { changesSince, lostTrack, noteBlocks } from "./votebook";
 
 const DIRECTORY_TTL = 30 * 60_000;
 
@@ -120,7 +120,7 @@ let snapshotHeight = 0;
 let stale = false;
 
 function persist() {
-  save(dirKey(), { at: Date.now(), height: snapshotHeight, complete: dir.complete, list: $state.snapshot(dir.list) });
+  save(dirKey(), { at: Date.now(), height: snapshotHeight, complete: dir.complete, list: $state.snapshot(dir.list), base: [...base], baseFirst });
 }
 
 async function loadAll(priority: "interactive" | "background") {
@@ -141,8 +141,13 @@ async function loadAll(priority: "interactive" | "background") {
   dir.complete = true;
   stale = live.blocks.some((b) => b.height > snapshotHeight && b.transactions > 0);
   const behind = snapshotBehind(rows);
+  const first = live.round ? (cachedRound(live.round.number)?.firstHeight ?? 0) : 0;
+  if (!behind && first && snapshotHeight >= first) {
+    base = new Map(rows.map((d) => [d.username.toLowerCase(), { votes: d.votes, voters: d.voters ?? 0 }]));
+    baseFirst = first;
+  }
   applySeats(true);
-  reapplyVotes();
+  void followVotes();
   persist();
   if (behind) retryBehind();
   else behindTries = 0;
@@ -218,26 +223,30 @@ async function lookUpLastBlocks() {
 /** Start the directory: cached copy first (instant), then the API. */
 export function startDirectory() {
   startUsernames();
-  const cached = load<{ at: number; height?: number; complete: boolean; list: Delegate[] }>(dirKey());
+  const cached = load<{ at: number; height?: number; complete: boolean; list: Delegate[]; base?: [string, { votes: string; voters: number }][]; baseFirst?: number }>(dirKey());
   if (cached?.list?.length) {
     snapshotHeight = cached.height ?? 0;
     dir.list = cached.list;
     dir.loaded = true;
     dir.complete = cached.complete;
+    if (cached.base && cached.baseFirst) {
+      base = new Map(cached.base);
+      baseFirst = cached.baseFirst;
+    }
     index();
   }
-  const fresh = cached && Date.now() - cached.at < 5 * 60_000;
+  const fresh = cached?.baseFirst && Date.now() - cached.at < 5 * 60_000;
   const reload = (p: "interactive" | "background") => loadAll(p).catch(() => setTimeout(() => reload("background"), 15_000));
   // the blocks first: they and the snapshot share the indexer's one heavy-read lane
   void firstLoad.then(async () => {
     if (!fresh) await reload(cached ? "background" : "interactive");
-    await applyRoundVotes(!!fresh).catch(() => {});
+    else void followVotes();
   });
-  // away long enough to reload the window instead of following it: votes may have been skipped
+  // away long enough to reload the window instead of following it: transactions may have been skipped
   let hiddenAt = 0;
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) hiddenAt = Date.now();
-    else if (hiddenAt && Date.now() - hiddenAt > 60_000) setTimeout(() => applyRoundVotes(false).catch(() => {}), 3000);
+    else if (hiddenAt && Date.now() - hiddenAt > 60_000) setTimeout(() => (lostTrack(), void followVotes()), 3000);
   });
   setInterval(() => {
     if (!document.hidden) reload("background");
@@ -246,7 +255,7 @@ export function startDirectory() {
   let lookedUp = false;
   onNewBlocks((blocks, txs) => {
     if (blocks.some((b) => b.height > snapshotHeight && b.transactions > 0)) stale = true;
-    for (const t of txs) if (t.typeName === "VOTE" && t.sender) void applyVote(t).catch(() => {});
+    if (noteBlocks(blocks, txs)) void followVotes();
     for (const b of blocks) {
       const d = byPk.get(b.generator.address.toLowerCase());
       if (d && (!d.blocks.last || d.blocks.last.height < b.height)) {
@@ -270,95 +279,53 @@ export function startDirectory() {
 }
 
 /**
- * Votes cast during a round count from the next one (totals are taken at each round's start), so
- * the snapshot shows them only then. Each vote seen live is applied at once as an estimate of the
- * next round's totals, vote ranks and seat arrangement: a vote's weight is the voter's liquid balance split by its
- * basis points, so the change per validator is balance × (new − old basis points) / 10,000, from
- * the voter's balance now and its vote before this one (2 requests per vote). Balance changes of
- * other voters are not followed. The next snapshot replaces the estimate; votes of the current
- * round are applied on top of it again.
+ * Votes cast and balances moved during a round count from the next one (totals are taken at each
+ * round's start), so the snapshot shows them only then. The list shows them at once, as what the next
+ * round's totals will be: the official totals of the round that began at `baseFirst`, plus the
+ * changes of its transactions so far (votebook.ts). Vote ranks and the seat arrangement follow.
  */
-interface VoteDelta {
-  height: number;
-  id: string;
-  /** validator name → change in base units */
-  weight: Map<string, bigint>;
-  /** validator name → +1 new voter, −1 voter gone */
-  voters: Map<string, number>;
-}
-const voteDeltas: VoteDelta[] = [];
-
-async function applyVote(t: Transaction) {
-  if (voteDeltas.some((v) => v.id === t.id)) return;
-  const [hist, bal] = await Promise.all([
-    indexer("/search/transactions", { sender: t.sender, type: "VOTE", limit: 5 }, "background"),
-    relay("/account/balance", { account_identifier: { address: t.sender } }, "background"),
-  ]);
-  const balance = BigInt(((bal.balances ?? []) as any[]).find((b) => !b.currency?.metadata?.asset_id || /^0+$/.test(b.currency.metadata.asset_id))?.value ?? "0");
-  const height = t.height ?? live.tip?.height ?? 0;
-  // the vote before this one (the indexer may not list this one yet)
-  const prevRow = ((hist.transactions ?? []) as any[]).find(
-    (e) => e.transaction?.transaction_identifier?.hash !== t.id && Number(e.block_identifier?.index ?? 0) <= height,
-  );
-  const before = new Map<string, number>();
-  for (const v of (prevRow?.transaction?.metadata?.body?.votes ?? []) as any[]) before.set(String(v.validator), Number(v.basis_points ?? 0));
-  const after = new Map(txVotes(t).map((v) => [v.validator, v.basisPoints]));
-  const delta: VoteDelta = { height, id: t.id, weight: new Map(), voters: new Map() };
-  // the old weights were taken before this vote's fee left the balance
-  const oldBalance = balance + BigInt(t.fee || "0");
-  for (const name of new Set([...before.keys(), ...after.keys()])) {
-    const b = before.get(name) ?? 0;
-    const a = after.get(name) ?? 0;
-    const w = (balance * BigInt(a)) / 10000n - (oldBalance * BigInt(b)) / 10000n;
-    if (w !== 0n) delta.weight.set(name, w);
-    if (!b !== !a) delta.voters.set(name, a ? 1 : -1);
+let base = new Map<string, { votes: string; voters: number }>();
+let baseFirst = 0;
+let following = false;
+let followAgain = false;
+async function followVotes() {
+  if (following) {
+    followAgain = true;
+    return;
   }
-  if (voteDeltas.some((v) => v.id === t.id)) return;
-  voteDeltas.push(delta);
-  applyDeltas([delta]);
+  following = true;
+  try {
+    do {
+      followAgain = false;
+      if (!baseFirst) return;
+      const first = baseFirst;
+      // a move below a millionth of all votes would not show
+      let all = 0n;
+      for (const b of base.values()) all += BigInt(b.votes);
+      const changes = await changesSince(first, live.blocks, all / 1_000_000n, (a) => byPk.get(a.toLowerCase())?.isResigned === false);
+      if (first === baseFirst) applyChanges(changes);
+      else followAgain = true;
+    } while (followAgain);
+  } catch {
+    /* the next transaction or round brings it */
+  } finally {
+    following = false;
+  }
 }
 
-/**
- * Votes cast in the current round before this page followed it (just opened, reloaded, or back
- * after a while): one request, then each is applied like a live one (votes already applied are
- * skipped). A cached list may already hold estimates, so it is read fresh first (`reread`).
- */
-async function applyRoundVotes(reread: boolean) {
-  const first = live.round ? cachedRound(live.round.number)?.firstHeight : 0;
-  if (!first) return;
-  const r = await indexer("/search/transactions", { type: "VOTE", limit: 100 }, "background");
-  const votes = ((r.transactions ?? []) as any[])
-    .map((e) => mapTx(e.transaction, "", Number(e.block_identifier?.index ?? 0)))
-    .filter((t) => (t.height ?? 0) >= first && t.sender);
-  if (!votes.length) return;
-  if (reread) await loadAll("background");
-  for (const t of votes.reverse()) await applyVote(t).catch(() => {});
-}
-
-/** After a snapshot: the votes of the current round again (older ones are in it). */
-function reapplyVotes() {
-  const first = (live.round ? cachedRound(live.round.number)?.firstHeight : 0) || snapshotHeight + 1;
-  for (let i = voteDeltas.length - 1; i >= 0; i--) if (voteDeltas[i].height < first) voteDeltas.splice(i, 1);
-  if (voteDeltas.length) applyDeltas(voteDeltas);
-}
-
-function applyDeltas(list: VoteDelta[]) {
+function applyChanges(changes: Awaited<ReturnType<typeof changesSince>>) {
   let changed = false;
-  for (const delta of list) {
-    for (const [name, w] of delta.weight) {
-      const d = byName.get(name.toLowerCase());
-      if (!d) continue;
-      const v = BigInt(d.votes) + w;
-      d.votes = (v < 0n ? 0n : v).toString();
-      changed = true;
-    }
-    for (const [name, n] of delta.voters) {
-      const d = byName.get(name.toLowerCase());
-      if (d && typeof d.voters === "number") {
-        d.voters = Math.max(0, d.voters + n);
-        changed = true;
-      }
-    }
+  for (const [name, b] of base) {
+    const d = byName.get(name);
+    if (!d) continue;
+    const c = changes.get(name);
+    const v = BigInt(b.votes) + (c?.weight ?? 0n);
+    const votes = (v < 0n ? 0n : v).toString();
+    const voters = Math.max(0, b.voters + (c?.voters ?? 0));
+    if (d.votes === votes && d.voters === voters) continue;
+    d.votes = votes;
+    d.voters = voters;
+    changed = true;
   }
   if (!changed) return;
   rankByVotes();
@@ -427,7 +394,7 @@ function applySeats(force = false) {
     index();
   }
   // every round start: read the snapshot again (the vote ranks and the seating queue are the round's)
-  if (newRound && !reloading && (stale || (r.firstHeight > 0 && snapshotHeight < r.firstHeight))) {
+  if (newRound && !reloading && (stale || (r.firstHeight > 0 && (snapshotHeight < r.firstHeight || baseFirst < r.firstHeight)))) {
     stale = false;
     reloading = true;
     loadAll("background")
@@ -435,6 +402,7 @@ function applySeats(force = false) {
       .finally(() => (reloading = false));
     return; // loadAll applies the seats again, then checks the swaps
   }
+  if (newRound) void followVotes(); // the seats brought the round's own totals
   checkPending(r).catch(() => (pendingKey = ""));
 }
 
