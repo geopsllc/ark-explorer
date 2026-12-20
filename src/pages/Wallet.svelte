@@ -13,7 +13,7 @@
   import { chain } from "../lib/chain";
   import { live, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
-  import { delegateByName, delegateByPk, forgingHealth, missed, missedCount, missedSinceLastBlock } from "../lib/delegates.svelte";
+  import { delegateByName, delegateByPk, dir, forgingHealth, missed, missedCount, missedSinceLastBlock } from "../lib/delegates.svelte";
   import { route, setQuery } from "../lib/router.svelte";
   import { ago, arkCompact, formatInt } from "../lib/format";
   import { assetOf, loadAssets, unitsText } from "../lib/assets.svelte";
@@ -80,7 +80,7 @@
   const kw = $derived(knownWallet(wallet?.address ?? id));
   const address = $derived(wallet?.address ?? (ADDRESS.test(id.toLowerCase()) ? id.toLowerCase() : ""));
   const del = $derived(wallet?.validator);
-  const delegate = $derived(wallet ? delegateByPk(wallet.address) : undefined);
+  const delegate = $derived((void dir.version, wallet ? delegateByPk(wallet.address) : undefined));
   /** the account's vote weight split: validators by basis points */
   const votes = $derived(wallet?.votes ?? []);
   $effect(() => {
@@ -204,6 +204,21 @@
     }
   });
   onDestroy(off);
+
+  // votes moved (the directory re-reads them when a vote lands): bring this page along
+  let seenVotes: string | undefined;
+  $effect(() => {
+    const v = delegate?.votes;
+    untrack(() => {
+      if (v === undefined || v === seenVotes) return;
+      if (seenVotes !== undefined) {
+        w.run(true);
+        if (tab === "voters") list.run(true);
+        loadCounts(address, !!del).catch(() => {});
+      }
+      seenVotes = v;
+    });
+  });
 
   const pages = $derived(Math.max(1, Math.ceil((totals[tab] ?? 0) / SIZE)));
   const isActive = $derived(!!delegate && !delegate.isResigned && delegate.rank > 0 && delegate.rank <= chain.activeDelegates);

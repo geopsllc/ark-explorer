@@ -33,7 +33,7 @@ import { firstLoad, live, nowMs, onNewBlocks } from "./live.svelte";
 import { startUsernames, usernameOf } from "./usernames.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
-import { mapSnapshotValidator, mapSummary } from "./ice";
+import { mapSnapshotValidator, mapSummary, mapTx } from "./ice";
 import type { Delegate, Transaction } from "./types";
 import { txVotes } from "./txinfo";
 
@@ -229,7 +229,16 @@ export function startDirectory() {
   const fresh = cached && Date.now() - cached.at < 5 * 60_000;
   const reload = (p: "interactive" | "background") => loadAll(p).catch(() => setTimeout(() => reload("background"), 15_000));
   // the blocks first: they and the snapshot share the indexer's one heavy-read lane
-  if (!fresh) void firstLoad.then(() => reload(cached ? "background" : "interactive"));
+  void firstLoad.then(async () => {
+    if (!fresh) await reload(cached ? "background" : "interactive");
+    await applyRoundVotes(!!fresh).catch(() => {});
+  });
+  // away long enough to reload the window instead of following it: votes may have been skipped
+  let hiddenAt = 0;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) hiddenAt = Date.now();
+    else if (hiddenAt && Date.now() - hiddenAt > 60_000) setTimeout(() => applyRoundVotes(false).catch(() => {}), 3000);
+  });
   setInterval(() => {
     if (!document.hidden) reload("background");
   }, DIRECTORY_TTL);
@@ -307,6 +316,23 @@ async function applyVote(t: Transaction) {
   if (voteDeltas.some((v) => v.id === t.id)) return;
   voteDeltas.push(delta);
   applyDeltas([delta]);
+}
+
+/**
+ * Votes cast in the current round before this page followed it (just opened, reloaded, or back
+ * after a while): one request, then each is applied like a live one (votes already applied are
+ * skipped). A cached list may already hold estimates, so it is read fresh first (`reread`).
+ */
+async function applyRoundVotes(reread: boolean) {
+  const first = live.round ? cachedRound(live.round.number)?.firstHeight : 0;
+  if (!first) return;
+  const r = await indexer("/search/transactions", { type: "VOTE", limit: 100 }, "background");
+  const votes = ((r.transactions ?? []) as any[])
+    .map((e) => mapTx(e.transaction, "", Number(e.block_identifier?.index ?? 0)))
+    .filter((t) => (t.height ?? 0) >= first && t.sender);
+  if (!votes.length) return;
+  if (reread) await loadAll("background");
+  for (const t of votes.reverse()) await applyVote(t).catch(() => {});
 }
 
 /** After a snapshot: the votes of the current round again (older ones are in it). */
