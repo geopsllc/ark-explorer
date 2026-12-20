@@ -3,7 +3,8 @@
  *
  * Request plan (the public API allows 200 requests/min per IP):
  * - Directory: /validators, 2 pages of 100 (the testnet has ~100 validators). Page 1 is loaded
- *   first and refreshed once per round; the rest loads in the background and refreshes every
+ *   first and refreshed whenever a block brings transactions (votes and transfers move vote
+ *   weights) and at each round change; the rest loads in the background and refreshes every
  *   30 min. Produced blocks and last block are updated locally from live blocks, so they are exact
  *   between refreshes. Voter counts come with the directory (Mainsail keeps them per validator).
  * - Missed blocks: every block says which consensus round it was proposed in, and round r > 0
@@ -16,6 +17,7 @@
  * Validators are keyed by address (lower case): blocks name their proposer by address and votes
  * name the validator's address. `Delegate.publicKey` holds the address too (see ms.ts).
  */
+import { untrack } from "svelte";
 import { get } from "./api";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
 import { chain, onRoundsChanged, roundOf, roundOrder } from "./chain";
@@ -24,7 +26,8 @@ import { live, nowMs, onNewBlocks } from "./live.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
 import { mapBlock, mapValidator } from "./ms";
-import type { Block, Delegate } from "./types";
+import { txVotes } from "./txinfo";
+import type { Block, Delegate, Transaction } from "./types";
 
 const DIRECTORY_TTL = 30 * 60_000;
 
@@ -90,9 +93,17 @@ function persist() {
   save(dirKey(), { at: Date.now(), complete: dir.complete, list: $state.snapshot(dir.list) });
 }
 
+/** top page reads in the order they were sent: an answer older than the one shown is dropped */
+let topSent = 0;
+let topShown = 0;
 async function loadPage(page: number, priority: "interactive" | "background"): Promise<number> {
+  const sent = page === 1 ? ++topSent : 0;
   const body = await get(`/validators?page=${page}&limit=100`, priority);
   const rows = (body.data as any[]).map(mapValidator);
+  if (page === 1) {
+    if (sent < topShown) return body.meta?.pageCount ?? 1;
+    topShown = sent;
+  }
   merge(rows);
   if (page === 1 && rows.length) dropOutdatedRanks(rows, priority);
   return body.meta?.pageCount ?? 1;
@@ -128,6 +139,60 @@ async function loadAll() {
   persist();
 }
 
+// ---------- live votes ----------
+// REST has a validator's new vote weight with the block that changed it, so the top page (one
+// request) is read again as soon as a block with transactions lands: votes, but also transfers and
+// registrations, since a voter's balance is its weight. Validators a vote names are checked for the
+// change: should a node behind the load balancer still lag, they are read again a moment later.
+const VOTE_RECHECK_MS = [0, 3000, 8000];
+/** when the top page was last read */
+let topAt = 0;
+let refreshing: Promise<void> | null = null;
+let again = false;
+
+/**
+ * Read the top page again. Votes and round changes go at "interactive" priority, ahead of the
+ * missed-block scan, which on a first visit uses up the background share of the request budget for
+ * a minute; the rest is background, one at a time (asked again meanwhile: one more read after it).
+ */
+async function refreshTop(priority: "interactive" | "background" = "background"): Promise<void> {
+  const read = () => {
+    topAt = Date.now();
+    return loadPage(1, priority).then(persist).catch(() => {});
+  };
+  if (priority === "interactive") return read();
+  if (refreshing) {
+    again = true;
+    return refreshing;
+  }
+  refreshing = (async () => {
+    do {
+      again = false;
+      await read();
+    } while (again);
+  })().finally(() => (refreshing = null));
+  return refreshing;
+}
+
+async function refreshVotes(named: string[]) {
+  if (document.hidden) return; // read again when the tab is shown
+  const votesOf = (pk: string) => byPk.get(pk.toLowerCase())?.votes;
+  const before = new Map(named.map((pk) => [pk, votesOf(pk)]));
+  for (const wait of VOTE_RECHECK_MS) {
+    if (wait) await new Promise((r) => setTimeout(r, wait));
+    await refreshTop(named.length ? "interactive" : "background");
+    // below the top 100: not on that page
+    const below = [...before.keys()].filter((pk) => !((byPk.get(pk.toLowerCase())?.rank || 1e9) <= 100));
+    await Promise.all(below.map((pk) => get(`/validators/${pk}`, "background").then((b) => merge([mapValidator(b.data)])).catch(() => {})));
+    if ([...before].every(([pk, v]) => votesOf(pk) !== v)) break;
+  }
+}
+
+function onVoteMoves(blocks: Block[], txs: Transaction[]) {
+  if (!blocks.some((b) => b.transactions > 0)) return;
+  void refreshVotes(txs.flatMap(txVotes).map((v) => v.publicKey).filter(Boolean));
+}
+
 /** Start the directory: cached copy first (instant), then the API. */
 export function startDirectory() {
   const cached = load<{ at: number; complete: boolean; list: Delegate[] }>(dirKey());
@@ -139,16 +204,21 @@ export function startDirectory() {
   }
   const stale = !cached || Date.now() - cached.at > DIRECTORY_TTL || !cached.complete;
 
-  const refreshTop = () => loadPage(1, cached ? "background" : "interactive").then(() => persist()).catch(() => {});
   if (stale) fullLoad = loadAll().catch(() => {});
-  else refreshTop();
+  else refreshTop("background");
+  // blocks are not followed while the tab is hidden: read the votes again when it is back
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && Date.now() - topAt > 10_000) refreshTop("interactive");
+  });
   setInterval(() => {
     if (!document.hidden && !fullLoad) fullLoad = loadAll().catch(() => {}).finally(() => (fullLoad = null));
   }, DIRECTORY_TTL);
 
-  // votes move with vote transactions: refresh the top page once per round
+  // votes move with transactions: refresh the top page when a block brings some, and at each
+  // round change (block rewards move them too)
   let lastRound = 0;
-  onNewBlocks((blocks) => {
+  onNewBlocks((blocks, txs) => {
+    onVoteMoves(blocks, txs);
     for (const b of blocks) {
       const d = byPk.get(b.generator.address.toLowerCase());
       if (d && (!d.blocks.last || d.blocks.last.height < b.height)) {
@@ -157,9 +227,24 @@ export function startDirectory() {
       }
     }
     const r = roundOf(blocks[blocks.length - 1].height);
-    // every visible tab (not just the polling one): one request per round keeps votes current
-    if (lastRound && r !== lastRound && !document.hidden) refreshTop();
+    // every visible tab (not just the polling one)
+    if (lastRound && r !== lastRound && !document.hidden) refreshTop("interactive");
     lastRound = r;
+  });
+  // REST ranks validators anew with every block but runs a block behind: read it as soon as RPC
+  // shows the round's last block, so the new ranking is up before the new round's first block
+  let endedRound = 0;
+  $effect.root(() => {
+    $effect(() => {
+      const h = live.head?.height;
+      untrack(() => {
+        if (!h || !chain.genesis || document.hidden) return;
+        const r = roundOf(h);
+        if (roundOf(h + 1) === r || r === endedRound) return;
+        endedRound = r;
+        refreshTop("interactive");
+      });
+    });
   });
 }
 

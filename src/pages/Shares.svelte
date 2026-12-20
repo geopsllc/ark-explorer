@@ -1,7 +1,7 @@
 <script lang="ts">
   // Hidden page (#/shares, or type "shares" in search): what sharing validators really pay voters.
   // Data is /shares.json, made every 6 hours by tools/ark-share in the deploy workflow; the page
-  // itself only checks live vote totals (one request) and each validator's latest payout.
+  // itself only checks each validator's latest payout.
   import { onMount, untrack } from "svelte";
   import Sym from "../components/Sym.svelte";
   import Addr from "../components/Addr.svelte";
@@ -10,6 +10,7 @@
   import { get } from "../lib/api";
   import { live } from "../lib/live.svelte";
   import { MULTIPAYMENT } from "../lib/ms";
+  import { delegateByAddress, dir } from "../lib/delegates.svelte";
 
   type Row = {
     rank: number; username: string; address: string; payer: string | null;
@@ -54,24 +55,14 @@
       return;
     }
     checkLastPayouts();
-    checkVotes();
   });
 
   // Votes change between crawls (a big voter moving shifts everyone's cut), so the calculator uses
-  // the live vote totals: one request for all validators (wei).
-  let liveVotes = $state<Record<string, number>>({});
-  async function checkVotes() {
-    try {
-      const body = await get(`/validators?limit=100`, "background");
-      for (const v of body.data ?? []) {
-        const w = v.attributes?.validatorVoteBalance;
-        if (w !== undefined) liveVotes[String(v.address).toLowerCase()] = Number(BigInt(w) / 10n ** 12n) / 1e6;
-      }
-    } catch {
-      /* keep the crawl's value */
-    }
-  }
-  const votesOf = (d: Row) => liveVotes[d.address.toLowerCase()] ?? d.votes;
+  // the directory's live vote totals (wei).
+  const votesOf = (d: Row) => {
+    const v = (void dir.version, delegateByAddress(d.address))?.votes;
+    return v === undefined ? d.votes : Number(BigInt(v) / 10n ** 12n) / 1e6;
+  };
 
   // The crawl runs every 6 hours; the latest payout is checked live (one request per delegate)
   // so "Last" and "gone dark" are current.

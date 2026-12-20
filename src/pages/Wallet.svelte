@@ -11,7 +11,7 @@
   import { ApiError, get, pagedNewestFirst } from "../lib/api";
   import { live, onNewBlocks, roundValidators } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
-  import { delegateByPk, forgingHealth, missed, missedCount, missedSinceLastBlock } from "../lib/delegates.svelte";
+  import { delegateByPk, dir, forgingHealth, missed, missedCount, missedSinceLastBlock } from "../lib/delegates.svelte";
   import { route, setQuery } from "../lib/router.svelte";
   import { ago, arkCompact, formatInt } from "../lib/format";
   import { involves } from "../lib/txinfo";
@@ -55,7 +55,9 @@
   const address = $derived(wallet?.address ?? (/^0x[0-9a-fA-F]{40}$/.test(id) ? id : ""));
   const cold = $derived(!!wallet?.cold);
   const del = $derived(wallet?.attributes?.delegate);
-  const delegate = $derived(wallet ? delegateByPk(wallet.address) : undefined);
+  const delegate = $derived((void dir.version, wallet ? delegateByPk(wallet.address) : undefined));
+  /** votes for this validator: the directory's (kept current), else the wallet's own */
+  const voteBalance = $derived(delegate?.votes ?? del?.voteBalance ?? "0");
   const votedFor = $derived(wallet?.attributes?.vote ? delegateByPk(wallet.attributes.vote) : undefined);
   // the API accepts usernames and any letter case too: show the canonical address in the URL
   $effect(() => {
@@ -132,6 +134,21 @@
   });
   onDestroy(off);
 
+  // votes moved (the directory re-reads them when a vote lands): bring this page along
+  let seenVotes: string | undefined;
+  $effect(() => {
+    const v = delegate?.votes;
+    untrack(() => {
+      if (v === undefined || v === seenVotes) return;
+      if (seenVotes !== undefined) {
+        w.run(true);
+        if (tab === "voters") list.run(true);
+        loadCounts();
+      }
+      seenVotes = v;
+    });
+  });
+
   const pages = $derived(Math.max(1, Math.ceil((totals[tab] ?? 0) / SIZE)));
   const isActive = $derived(!!delegate && !delegate.isResigned && delegate.rank > 0 && delegate.rank <= roundValidators());
   const healthMissed = $derived(delegate ? (void missed.lastMissed, missedSinceLastBlock(delegate)) : 0);
@@ -187,7 +204,7 @@
       {#if del}
         <div class="stat">
           <div class="label">Votes received</div>
-          <div class="value">{arkCompact(del.voteBalance)}<Sym /></div>
+          <div class="value">{arkCompact(voteBalance)}<Sym /></div>
           <div class="sub">
             {delegate ? `${delegate.production.approval.toFixed(2)}% · ` : ""}{delegate?.voters !== undefined
               ? `${formatInt(delegate.voters)} voters`
@@ -277,7 +294,7 @@
                 <tr>
                   <td><Addr address={v.address} full /></td>
                   <td class="right"><Amount value={v.balance} decimals={2} /></td>
-                  <td class="right muted">{del && BigInt(del.voteBalance) > 0n ? ((Number(BigInt(v.balance) * 10000n / BigInt(del.voteBalance)) / 100).toFixed(2) + "%") : ""}</td>
+                  <td class="right muted">{BigInt(voteBalance) > 0n ? ((Number(BigInt(v.balance) * 10000n / BigInt(voteBalance)) / 100).toFixed(2) + "%") : ""}</td>
                 </tr>
               {:else}
                 <tr><td colspan="3" class="muted">No voters.</td></tr>
