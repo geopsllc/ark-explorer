@@ -10,6 +10,7 @@
   import { get } from "../lib/api";
   import { live } from "../lib/live.svelte";
   import { chain } from "../lib/chain";
+  import { delegateByAddress, dir } from "../lib/delegates.svelte";
 
   type Row = {
     rank: number; username: string; address: string; payer: string | null;
@@ -54,30 +55,19 @@
       return;
     }
     checkLastPayouts();
-    checkVotes();
   });
 
   // Votes change between crawls (a big voter moving shifts everyone's cut), so the calculator uses
-  // the live vote totals and ranks: one request for the top 100. A validator that has dropped out of
-  // the forging seats since the crawl forges nothing, so it is left off the page.
-  let liveVotes = $state<Record<string, number>>({});
-  let liveRank = $state<Record<string, number>>({});
-  let ranksLive = $state(false);
-  async function checkVotes() {
-    try {
-      const body = await get(`/delegates?limit=100`, "background");
-      for (const v of body.data ?? []) {
-        liveVotes[v.address] = Number(v.votes) / 1e8;
-        liveRank[v.address] = Number(v.rank);
-      }
-      ranksLive = true;
-    } catch {
-      /* keep the crawl's value */
-    }
-  }
-  const votesOf = (d: Row) => liveVotes[d.address] ?? d.votes;
-  /** live rank; 0 = below the top 100 */
-  const rankOf = (d: Row) => (ranksLive ? (liveRank[d.address] ?? 0) : d.rank);
+  // the directory's live vote totals and ranks. A validator that has dropped out of the forging
+  // seats since the crawl forges nothing, so it is left off the page.
+  const liveOf = (d: Row) => (void dir.version, delegateByAddress(d.address));
+  const votesOf = (d: Row) => {
+    const v = liveOf(d)?.votes;
+    return v === undefined ? d.votes : Number(v) / 1e8;
+  };
+  const ranksLive = $derived(dir.loaded);
+  /** live rank; 0 = none */
+  const rankOf = (d: Row) => (ranksLive ? liveOf(d)?.rank || 0 : d.rank);
   /** out of the forging seats now (by the live ranks): left off the page */
   const isOut = (d: Row) => ranksLive && !(rankOf(d) > 0 && rankOf(d) <= chain.activeDelegates);
   const shown = $derived(data ? data.delegates.filter((d) => !isOut(d)) : []);

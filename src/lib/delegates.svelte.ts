@@ -2,9 +2,10 @@
  * Delegate directory, voter counts and missed-block tracking.
  *
  * Request plan (the public API allows 200 requests/min per IP):
- * - Directory: ~14 pages of 100. Page 1 (ranks 1-100) is loaded first and refreshed once per
- *   round; the rest load in the background and refresh every 30 min. Produced blocks and last
- *   block are updated locally from live blocks, so they are exact between refreshes.
+ * - Directory: ~14 pages of 100. Page 1 (ranks 1-100) is loaded first and refreshed when a vote
+ *   lands, within 30 s of any other transaction, and at each round change; the rest load in the
+ *   background and refresh every 30 min. Produced blocks and last block are updated locally from
+ *   live blocks, so they are exact between refreshes.
  * - Voter counts (voters with >= 1 ARK): the API has no bulk form, so it is one
  *   `/delegates/{pk}/voters?limit=1&balance.from=1e8` per delegate on screen, 6 at a time, in screen
  *   order, cached for 30 min (51 counts take a few seconds).
@@ -25,7 +26,8 @@ import { healthFromStreak } from "./roundview";
 import { live, nowMs, onNewBlocks } from "./live.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
-import type { Block, Delegate } from "./types";
+import { txVotes } from "./txinfo";
+import type { Block, Delegate, Transaction } from "./types";
 
 const DIRECTORY_TTL = 30 * 60_000;
 const VOTERS_TTL = 30 * 60_000;
@@ -89,9 +91,17 @@ function persist() {
   save(dirKey(), { at: Date.now(), complete: dir.complete, list: $state.snapshot(dir.list) });
 }
 
+/** top page reads in the order they were sent: an answer older than the one shown is dropped */
+let topSent = 0;
+let topShown = 0;
 async function loadPage(page: number, priority: "interactive" | "background"): Promise<number> {
+  const sent = page === 1 ? ++topSent : 0;
   const body = await get(`/delegates?page=${page}&limit=100&orderBy=rank:asc`, priority);
   const rows = body.data as Delegate[];
+  if (page === 1) {
+    if (sent < topShown) return body.meta?.pageCount ?? 1;
+    topShown = sent;
+  }
   merge(rows);
   if (page === 1 && rows.length) dropOutdatedRanks(rows, priority);
   return body.meta?.pageCount ?? 1;
@@ -127,6 +137,84 @@ async function loadAll() {
   persist();
 }
 
+// ---------- live votes ----------
+// The API has a delegate's new vote weight with the block that changed it, so the top page (one
+// request) is read again as soon as a vote lands. Other transactions move weights too (a voter's
+// balance is its weight) but come far more often: those refresh at most every MOVES_GAP_MS, to stay
+// well inside the 200 requests a minute. Delegates a vote names are checked for the change: should a
+// node behind the load balancer still lag, they are read again a moment later.
+const MOVES_GAP_MS = 30_000;
+let movesTimer: ReturnType<typeof setTimeout> | undefined;
+const VOTE_RECHECK_MS = [0, 3000, 8000];
+/** when the top page was last read */
+let topAt = 0;
+let refreshing: Promise<void> | null = null;
+let again = false;
+
+/**
+ * Read the top page again. Votes and round changes go at "interactive" priority, ahead of the
+ * missed-block scan, which on a first visit uses up the background share of the request budget for
+ * a minute; the rest is background, one at a time (asked again meanwhile: one more read after it).
+ */
+async function refreshTop(priority: "interactive" | "background" = "background"): Promise<void> {
+  const read = () => {
+    topAt = Date.now();
+    return loadPage(1, priority).then(persist).catch(() => {});
+  };
+  if (priority === "interactive") return read();
+  if (refreshing) {
+    again = true;
+    return refreshing;
+  }
+  refreshing = (async () => {
+    do {
+      again = false;
+      await read();
+    } while (again);
+  })().finally(() => (refreshing = null));
+  return refreshing;
+}
+
+async function refreshVotes(named: string[]) {
+  if (document.hidden) return; // read again when the tab is shown
+  const votesOf = (pk: string) => byPk.get(pk)?.votes;
+  const before = new Map(named.map((pk) => [pk, votesOf(pk)]));
+  for (const wait of VOTE_RECHECK_MS) {
+    if (wait) await new Promise((r) => setTimeout(r, wait));
+    await refreshTop(named.length ? "interactive" : "background");
+    // below the top 100: not on that page
+    const below = [...before.keys()].filter((pk) => !((byPk.get(pk)?.rank || 1e9) <= 100));
+    await Promise.all(below.map((pk) => get(`/delegates/${pk}`, "background").then((b) => merge([b.data as Delegate])).catch(() => {})));
+    if ([...before].every(([pk, v]) => votesOf(pk) !== v)) break;
+  }
+  if (named.length) void recountVoters(named);
+}
+
+function onVoteMoves(blocks: Block[], txs: Transaction[]) {
+  if (!blocks.some((b) => b.transactions > 0)) return;
+  const named = txs.flatMap(txVotes).map((v) => v.publicKey);
+  if (named.length) void refreshVotes(named);
+  else movesTimer ??= setTimeout(() => {
+    movesTimer = undefined;
+    void refreshVotes([]);
+  }, Math.max(0, topAt + MOVES_GAP_MS - Date.now()));
+}
+
+/** Voter counts of delegates a vote named, for those already counted (the others come when shown). */
+async function recountVoters(pks: string[]) {
+  for (const pk of new Set(pks)) {
+    if (dir.voters[pk] === undefined) continue;
+    try {
+      const body = await get(`/delegates/${pk}/voters?limit=1&balance.from=100000000`, "background");
+      if (typeof body.meta?.totalCount !== "number" || body.meta.totalCount === dir.voters[pk]) continue;
+      dir.voters = { ...dir.voters, [pk]: body.meta.totalCount };
+      save(votersKey(), { at: votersAt || Date.now(), counts: $state.snapshot(dir.voters) });
+    } catch {
+      /* the next 30 min refresh has it */
+    }
+  }
+}
+
 /** Start the directory: cached copy first (instant), then the API. */
 export function startDirectory() {
   const cached = load<{ at: number; complete: boolean; list: Delegate[] }>(dirKey());
@@ -147,16 +235,21 @@ export function startDirectory() {
     }
   }
 
-  const refreshTop = () => loadPage(1, cached ? "background" : "interactive").then(() => persist()).catch(() => {});
   if (stale) fullLoad = loadAll().catch(() => {});
-  else refreshTop();
+  else refreshTop("background");
+  // blocks are not followed while the tab is hidden: read the votes again when it is back
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && Date.now() - topAt > 10_000) refreshTop("interactive");
+  });
   setInterval(() => {
     if (!document.hidden && !fullLoad) fullLoad = loadAll().catch(() => {}).finally(() => (fullLoad = null));
   }, DIRECTORY_TTL);
 
-  // votes move with vote transactions: refresh the top page once per round
+  // votes move with transactions: refresh the top page when a block brings some, and at each
+  // round change (block rewards move them too)
   let lastRound = 0;
-  onNewBlocks((blocks) => {
+  onNewBlocks((blocks, txs) => {
+    onVoteMoves(blocks, txs);
     for (const b of blocks) {
       const d = byPk.get(b.generator.publicKey);
       if (d && (!d.blocks.last || d.blocks.last.height < b.height)) {
@@ -164,9 +257,12 @@ export function startDirectory() {
         d.blocks.last = { id: b.id, height: b.height, timestamp: b.timestamp };
       }
     }
-    const r = roundOf(blocks[blocks.length - 1].height);
-    // every visible tab (not just the polling one): one request per round keeps votes current
-    if (lastRound && r !== lastRound && !document.hidden) refreshTop();
+    // Core ranks delegates anew when a round's last block is applied: read the ranking right then, so
+    // it is up before the new round's first block, and once more at that block (a node behind the
+    // load balancer may lag). Every visible tab does (not just the polling one).
+    const tip = blocks[blocks.length - 1].height;
+    const r = roundOf(tip);
+    if (!document.hidden && (roundOf(tip + 1) !== r || (lastRound && r !== lastRound))) refreshTop("interactive");
     lastRound = r;
   });
 }
