@@ -1,21 +1,18 @@
 /**
  * Near-live chain state: the tip, recent blocks/transactions and the current round.
  *
- * Two sources, because the testnet's REST API runs one block behind (measured Nov 2026: block N
- * shows up there only once block N+1 is committed, ~8.7 s after N's timestamp, or much later
- * when N+1 needed extra consensus rounds):
- * - the node's JSON-RPC (eth_getBlockByNumber "latest") has a block 1-1.4 s after its timestamp.
+ * Two sources (measured on the rc.10 testnet, 2026-12-20, 13 blocks):
+ * - the node's JSON-RPC (eth_getBlockByNumber "latest") has a block 0.5-1 s after its timestamp.
  *   It is load-balanced over nodes that can be a block apart, so "latest" sometimes goes back
  *   one: older answers are ignored. The tip watcher polls shortly after the next block is due
- *   (+0.9, +1.3, +1.7, +2.2 s…),
- *   then every 1.5 s (later consensus rounds; ~18 s after a missed proposal, ~32 s after two, see
- *   chain.ts), slower once the chain looks stalled: ~20-30 requests/min, under the RPC limit.
- *   Those blocks only say number, hash, proposer and time; they are shown as provisional blocks
- *   of the round (`live.head`, the Forging View) until REST has them;
+ *   (HEAD_OFFSETS), then every 1.5 s (later consensus rounds; ~18 s after a missed proposal, ~32 s
+ *   after two, see chain.ts), slower once the chain looks stalled: ~20-30 requests/min, under the
+ *   RPC limit. Those blocks only say number, hash, proposer and time; they are shown as provisional
+ *   blocks of the round (`live.head`, the Forging View) until REST has them;
  * - REST (/blocks?number.from=<tip+1>) gives the full blocks (consensus round, fees,
- *   transactions). It is polled as soon as the tip watcher shows that REST has something new.
- *   Without RPC the poller falls back to its own schedule (a block reaches REST ~16 s after the
- *   one before it).
+ *   transactions) 0.7-1.1 s after their timestamp, 0-0.4 s after RPC (up to rc.9 it ran a whole
+ *   block behind). It is polled as soon as the tip watcher shows a block REST has not given yet.
+ *   Without RPC the poller falls back to its own schedule.
  *
  * Only one visible tab per browser polls (leader election over localStorage); it shares what it
  * gets with the other tabs over BroadcastChannel, so extra tabs cost no requests. Hidden tabs
@@ -39,10 +36,10 @@ const KEEP_TXS = 100;
 // rc.10 (2026-12-15, 25 blocks): RPC had a round-0 block 0.5 s after it was due in 24 of 25 (0.7 s
 // in the other), answering ~0.75-1.1 s after the block's timestamp (rc.9: 1.2-3 s)
 const HEAD_OFFSETS = [500, 800, 1100, 1500, 2000, 2800, 3600, 5000, 7000];
-/** REST fallback polls (no RPC) after the next block is due on REST (tip + 2 × 8 s: it lags a block) */
+/** REST fallback polls (no RPC) after the next block is due (tip + 8 s) */
 const POLL_OFFSETS = [700, 1200, 1700, 2300, 3000, 4000, 5500, 7000];
-/** REST polls after the tip watcher saw REST should have more (it gets block N ~0.7 s after RPC has N+1) */
-const CATCH_OFFSETS = [0, 600, 1300, 2500, 4000];
+/** REST polls after the tip watcher saw a new block (REST has it 0-0.4 s after RPC) */
+const CATCH_OFFSETS = [0, 450, 1000, 1700, 2700, 4000];
 
 /** The newest block known: from RPC (ahead of REST), or the REST tip. */
 export interface Head {
@@ -57,7 +54,7 @@ export interface Head {
 export const live = $state({
   /** newest block in the REST API (full data) */
   tip: null as Block | null,
-  /** newest block known (RPC sees it ~8 s before REST): drives heights, timing and the round view */
+  /** newest block known (RPC sees it a moment before REST): drives heights, timing and the round view */
   head: null as Head | null,
   blocks: [] as Block[],
   txs: [] as Transaction[],
@@ -261,7 +258,7 @@ async function syncRound(): Promise<void> {
     } catch {
       // REST is well into this round but does not know it: the round numbers are off
       if ((live.tip?.height ?? 0) >= start + 2) void checkRounds();
-      // the next round's order is not out yet (REST has it ~1 block later): work it out from the
+      // the next round's order is not out yet (REST has it with the last block, a moment after RPC): work it out from the
       // consensus contract, else keep showing the last round
       if (await predictRound(next).catch(() => false)) return;
     } finally {
@@ -276,8 +273,8 @@ async function syncRound(): Promise<void> {
 // Mainsail draws each round's validators in the consensus contract (shuffled with prevrandao, so
 // it cannot be computed) when the previous round's last block is committed; the proposer of turn
 // s is list[(totalRound + s) % R]. REST publishes the round only once it has that last block,
-// which is one block (or a missed turn, ~17 s) after RPC shows it, so the new round's first turns
-// had no countdown, Now or Late. JSON-RPC eth_call answers from the latest state only (block tags
+// a moment after RPC shows it (a whole block later up to rc.9, or when REST falls behind), and
+// until then the new round's first turns would have no countdown, Now or Late. JSON-RPC eth_call answers from the latest state only (block tags
 // are ignored), so the running round's list is read while it runs, and the next one right after
 // its last block shows up.
 const GET_ROUND_VALIDATORS = "0xa250eaf1"; // ConsensusV1.getRoundValidators()
@@ -416,8 +413,8 @@ function nextAt(at: (now: number) => number, after: number, now: number): number
   return t;
 }
 
-/** REST should have more than it has shown: RPC is at least 2 blocks ahead of it (REST lags one). */
-const restBehind = () => !!live.tip && !!live.head && live.head.height - 1 > live.tip.height;
+/** RPC has shown a block REST has not given yet. */
+const restBehind = () => !!live.tip && !!live.head && live.head.height > live.tip.height;
 
 /** RPC answers: REST polls follow the tip watcher instead of their own schedule. */
 let rpcOk = false;
@@ -430,8 +427,7 @@ function nextPollAt(now: number): number {
     behindSince ||= now;
     return nextAt(schedule(behindSince, 0, CATCH_OFFSETS), lastPoll, now);
   }
-  // no RPC: REST shows a block ~16 s after the one before it (it waits for the next commit)
-  return nextAt(schedule(live.tip!.timestamp.unix * 1000, 2 * chain.blocktime * 1000, POLL_OFFSETS), lastPoll, now);
+  return nextAt(schedule(live.tip!.timestamp.unix * 1000, chain.blocktime * 1000, POLL_OFFSETS), lastPoll, now);
 }
 
 async function poll(leader = true) {
@@ -625,7 +621,7 @@ export async function startLive() {
     if (load<{ id: string }>(leaderKey())?.id === tabId) remove(leaderKey());
   });
 
-  // followers stay fresh even if the leader's messages are missed (REST is always a block behind)
+  // followers stay fresh even if the leader's messages are missed
   setInterval(() => {
     if (!live.leader && !document.hidden && live.tip && nowMs() - live.tip.timestamp.unix * 1000 > 6 * chain.blocktime * 1000) {
       poll(false).catch(() => {});

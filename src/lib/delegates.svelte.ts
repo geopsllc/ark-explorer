@@ -17,7 +17,6 @@
  * Validators are keyed by address (lower case): blocks name their proposer by address and votes
  * name the validator's address. `Delegate.publicKey` holds the address too (see ms.ts).
  */
-import { untrack } from "svelte";
 import { get } from "./api";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
 import { chain, onRoundsChanged, roundOf, roundOrder } from "./chain";
@@ -226,25 +225,13 @@ export function startDirectory() {
         d.blocks.last = { id: b.id, height: b.height, timestamp: b.timestamp };
       }
     }
-    const r = roundOf(blocks[blocks.length - 1].height);
-    // every visible tab (not just the polling one)
-    if (lastRound && r !== lastRound && !document.hidden) refreshTop("interactive");
+    // ranks come with every block: read them at a round's last block, so the new ranking is up before
+    // the next round's first one, and once more at that block (a node behind the load balancer may
+    // lag). Every visible tab does (not just the polling one).
+    const tip = blocks[blocks.length - 1].height;
+    const r = roundOf(tip);
+    if (!document.hidden && (roundOf(tip + 1) !== r || (lastRound && r !== lastRound))) refreshTop("interactive");
     lastRound = r;
-  });
-  // REST ranks validators anew with every block but runs a block behind: read it as soon as RPC
-  // shows the round's last block, so the new ranking is up before the new round's first block
-  let endedRound = 0;
-  $effect.root(() => {
-    $effect(() => {
-      const h = live.head?.height;
-      untrack(() => {
-        if (!h || !chain.genesis || document.hidden) return;
-        const r = roundOf(h);
-        if (roundOf(h + 1) === r || r === endedRound) return;
-        endedRound = r;
-        refreshTop("interactive");
-      });
-    });
   });
 }
 
@@ -513,7 +500,7 @@ export async function startMissedScan() {
 
 /**
  * Height of the validator's newest block: its block in the live round counts as soon as it shows
- * up (RPC, ~1 s), not only once REST has it and `blocks.last` moves (often a block later), so the
+ * up (RPC, ~1 s), not only once REST has it and `blocks.last` moves (a moment later), so the
  * health dot turns green the moment the block arrives.
  */
 function latestBlockHeight(d: Delegate): number {
@@ -542,7 +529,7 @@ function missStreak(d: Delegate): number[] {
 
 /**
  * The validator's missed turns in the live round that the scan does not have yet: the scan reads
- * REST blocks, often a block (~9 s) behind RPC, while the round already shows the turn as missed
+ * REST blocks, a moment behind RPC, while the round already shows the turn as missed
  * once the next block arrives. Same positions as the scan's: the round's first turn is its first
  * block number plus the misses below it, and every turn of the round after that is one more.
  */
