@@ -140,8 +140,8 @@ async function loadAll() {
 
 // ---------- live votes ----------
 // REST has a validator's new vote weight with the block that changed it, so the top page (one
-// request) is read again as soon as a block with transactions lands: votes, but also transfers and
-// registrations, since a voter's balance is its weight. Validators a vote names are checked for the
+// request, every validator's total) is read again as soon as a vote lands, and within 30 s of any other
+// transaction, since a voter's balance is its weight. Validators a vote names are checked for the
 // change: should a node behind the load balancer still lag, they are read again a moment later.
 const VOTE_RECHECK_MS = [0, 3000, 8000];
 /** when the top page was last read */
@@ -187,9 +187,18 @@ async function refreshVotes(named: string[]) {
   }
 }
 
+/** Transactions other than votes move totals too, a little each: read at most this often for them. */
+const MOVES_GAP_MS = 30_000;
+let movesTimer: ReturnType<typeof setTimeout> | undefined;
 function onVoteMoves(blocks: Block[], txs: Transaction[]) {
   if (!blocks.some((b) => b.transactions > 0)) return;
-  void refreshVotes(txs.flatMap(txVotes).map((v) => v.publicKey).filter(Boolean));
+  const named = txs.flatMap(txVotes).map((v) => v.publicKey).filter(Boolean);
+  if (named.length) void refreshVotes(named);
+  else
+    movesTimer ??= setTimeout(() => {
+      movesTimer = undefined;
+      void refreshVotes([]);
+    }, Math.max(0, topAt + MOVES_GAP_MS - Date.now()));
 }
 
 /** Start the directory: cached copy first (instant), then the API. */

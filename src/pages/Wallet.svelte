@@ -134,20 +134,29 @@
   });
   onDestroy(off);
 
-  // votes moved (the directory re-reads them when a vote lands): bring this page along
+  // votes moved: the total follows the directory; the voters are read again (one request at most every 30 s, since on a busy network totals move all the time)
   let seenVotes: string | undefined;
+  let votersAt = 0;
+  let votersTimer: ReturnType<typeof setTimeout> | undefined;
+  function refreshVoters() {
+    votersTimer = undefined;
+    votersAt = Date.now();
+    if (document.hidden || !address) return;
+    if (tab === "voters") list.run(true);
+    else
+      get(`/validators/${address}/voters?limit=1`, "background", countsAbort.signal)
+        .then((r) => typeof r.meta?.totalCount === "number" && (totals.voters = r.meta.totalCount))
+        .catch(() => {});
+  }
   $effect(() => {
     const v = delegate?.votes;
     untrack(() => {
       if (v === undefined || v === seenVotes) return;
-      if (seenVotes !== undefined) {
-        w.run(true);
-        if (tab === "voters") list.run(true);
-        loadCounts();
-      }
+      if (seenVotes !== undefined) votersTimer ??= setTimeout(refreshVoters, Math.max(0, votersAt + 30_000 - Date.now()));
       seenVotes = v;
     });
   });
+  onDestroy(() => clearTimeout(votersTimer));
 
   const pages = $derived(Math.max(1, Math.ceil((totals[tab] ?? 0) / SIZE)));
   const isActive = $derived(!!delegate && !delegate.isResigned && delegate.rank > 0 && delegate.rank <= roundValidators());
