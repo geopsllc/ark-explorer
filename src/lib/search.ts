@@ -11,6 +11,7 @@ export const ADDRESS = /^tice1[02-9ac-hj-np-z]{58}$/;
 export async function search(input: string): Promise<string | null> {
   const q = input.trim();
   if (!q) return null;
+  if (q.toLowerCase() === "shares") return "#/shares";
   if (ADDRESS.test(q.toLowerCase())) return `#/wallet/${q.toLowerCase()}`;
   if (/^\d+$/.test(q)) return `#/block/${q}`;
   if (/^(0x)?[0-9a-fA-F]{64}$/.test(q)) {

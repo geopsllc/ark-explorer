@@ -11,6 +11,7 @@
   import Assets from "./pages/Assets.svelte";
   import AssetPage from "./pages/Asset.svelte";
   import LockPage from "./pages/Lock.svelte";
+  import Shares from "./pages/Shares.svelte";
   import { PRIMARY_API, TITLE } from "./lib/site";
   import { live, startLive } from "./lib/live.svelte";
   import { startDirectory, startMissedScan } from "./lib/delegates.svelte";
@@ -60,6 +61,8 @@
       <Wallets />
     {:else if page === "wallet" && route.parts[1]}
       <WalletPage id={route.parts[1]} />
+    {:else if page === "shares"}
+      <Shares />
     {:else if page === "assets"}
       <Assets />
     {:else if page === "asset" && route.parts[1]}
