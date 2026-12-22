@@ -11,7 +11,7 @@
   import { chain, rewardOfRank } from "../lib/chain";
   import { delegateByAddress, dir } from "../lib/delegates.svelte";
   import { loader } from "../lib/loader.svelte";
-  import { followShares, inFull, intervalEnd, loadShares, MIN_SHARE_BP, paidShare, reading, shares, type Reading, type Sharer } from "../lib/shares.svelte";
+  import { followShares, inFull, intervalEnd, listed, loadShares, MIN_SHARE_BP, paidShare, reading, shares, type Reading, type Sharer } from "../lib/shares.svelte";
   import type { Delegate } from "../lib/types";
 
   /** A vote is split: at most this much of a balance goes to one validator (vote.maxBasisPointsPerValidator). */
@@ -85,7 +85,7 @@
     for (const s of shares.list) {
       const d = delegateByAddress(s.address);
       const r = reading(s, minute);
-      if (!d || !seated(s.address) || !r || r.terms.bp < MIN_SHARE_BP) continue;
+      if (!d || !seated(s.address) || !r || !listed(r.terms)) continue;
       const real = (r.terms.bp / 10_000) * (r.paid ?? 1);
       const day = r.state === "dark" || !slice ? null : (real * forgedPerDay(d) * slice) / (arkToNumber(d.votes) + slice);
       out.push({ s, d, r, real, day });
@@ -146,7 +146,7 @@
       <div class="stat">
         <div class="label">Sharing validators</div>
         <div class="value">{paying.length}</div>
-        <div class="sub">seated, {MIN_SHARE_BP / 100}% or more</div>
+        <div class="sub">daily, {MIN_SHARE_BP / 100}% or more</div>
       </div>
       <div class="stat">
         <div class="label">Median share</div>
@@ -189,7 +189,6 @@
               <th class="right sort" onclick={() => sortBy("share")} title="The share of everything forged that the validator declared for its voters">Share{sort === "share" ? (desc ? " ↓" : " ↑") : ""}</th>
               <th class="right sort" onclick={() => sortBy("reward")} title="Estimated reward for giving the validator 5% of the amount above, the most one validator can get">Per day{sort === "reward" ? (desc ? " ↓" : " ↑") : ""}</th>
               <th class="right hide-sm" title="Yearly return on the 5% given to this validator, not compounded">APR</th>
-              <th class="hide-md">Payouts</th>
               <th class="right hide-md" title="Longest wait from voting to the first payout: a payout is due within one interval after the interval it is for">First payout</th>
               <th class="right sort hide-lg" onclick={() => sortBy("voters")}>Voters{sort === "voters" ? (desc ? " ↓" : " ↑") : ""}</th>
               <th class="right sort hide-lg" onclick={() => sortBy("votes")}>Votes{sort === "votes" ? (desc ? " ↓" : " ↑") : ""}</th>
@@ -219,7 +218,6 @@
                   {:else}{fmtRoot(x.day)}<Sym />{/if}
                 </td>
                 <td class="right muted hide-sm">{x.day && slice ? percent(((x.day * 365) / slice) * 100) : "–"}</td>
-                <td class="muted hide-md">{schedule(r.terms.days)}</td>
                 <td class="right muted hide-md">≤ {r.terms.days * 2 + (r.starts ? Math.ceil((r.terms.fromMs - now) / 86_400_000) : 0)} d</td>
                 <td class="right hide-lg">{formatInt(d.voters)}</td>
                 <td class="right hide-lg">{compact(arkToNumber(d.votes))}<Sym /></td>
@@ -227,7 +225,7 @@
               </tr>
               {#if open === s.address}
                 <tr class="details">
-                  <td colspan="10">
+                  <td colspan="9">
                     <div class="kv">
                       <div class="k">Share</div>
                       <div>
@@ -282,7 +280,7 @@
                 </tr>
               {/if}
             {:else}
-              <tr><td colspan="10" class="muted">{list.state.loading ? "Loading…" : "No sharing validators found."}</td></tr>
+              <tr><td colspan="9" class="muted">{list.state.loading ? "Loading…" : "No sharing validators found."}</td></tr>
             {/each}
           </tbody>
         </table>
@@ -290,8 +288,8 @@
     </div>
     <p class="foot faint">
       A vote is split over at least 20 validators, so one gets at most 5% of what you hold. Estimates assume the validator keeps its
-      present seat, share and votes, and add your 5% to its votes. Listed are the seated validators that declared {MIN_SHARE_BP / 100}% or more
-      on the chain. The network's indexer compares their payouts with what each voter was owed; a payout may arrive until one interval
+      present seat, share and votes, and add your 5% to its votes. Listed are the seated validators that declared {MIN_SHARE_BP / 100}% or more,
+      paid daily, on the chain. The network's indexer compares their payouts with what each voter was owed; a payout may arrive until one interval
       after the one it is for.
     </p>
   {/if}

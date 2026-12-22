@@ -18,8 +18,9 @@ import { STORE } from "./site";
 import { load, save } from "./storage";
 import type { Block, Transaction } from "./types";
 
-/** Validators sharing less are left out, as on the other explorers. */
+/** Listed: at least this share, paid daily (the other choice is weekly), as on the other explorers. */
 export const MIN_SHARE_BP = 5000;
+export const listed = (t: { bp: number; days: number }) => t.bp >= MIN_SHARE_BP && t.days === 1;
 const REFRESH_MS = 10 * 60_000;
 /** A payout can take several transactions over a few blocks: read once they are likely all in. */
 const PAYOUT_SETTLE_MS = 30_000;
@@ -59,15 +60,15 @@ const key = () => `${STORE}:shares`;
 const persist = () => save(key(), $state.snapshot(shares.list));
 
 /** Every declaration, newest first, by validator. */
-async function declarations(signal?: AbortSignal): Promise<Map<string, { height: number; bp: number }[]>> {
-  const out = new Map<string, { height: number; bp: number }[]>();
+async function declarations(signal?: AbortSignal): Promise<Map<string, { height: number; bp: number; days: number }[]>> {
+  const out = new Map<string, { height: number; bp: number; days: number }[]>();
   for (let offset = 0; offset < 5000; ) {
     const r = await indexer("/search/transactions", { type: "SHARE_DECLARE", offset, limit: 100 }, "interactive", signal);
     for (const e of (r.transactions ?? []) as any[]) {
       const m = e.transaction?.metadata ?? {};
       if (!m.sender) continue;
       const list = out.get(m.sender) ?? [];
-      list.push({ height: Number(e.block_identifier?.index ?? 0), bp: Number(m.body?.share_basis_points ?? 0) });
+      list.push({ height: Number(e.block_identifier?.index ?? 0), bp: Number(m.body?.share_basis_points ?? 0), days: Number(m.body?.interval_days ?? 0) });
       out.set(m.sender, list);
     }
     if (r.next_offset === undefined || r.next_offset === null) break;
@@ -125,7 +126,7 @@ export async function loadShares(wanted: (address: string) => boolean, signal?: 
   const old = new Map(shares.list.map((s) => [s.address, s]));
   shares.list = [...declared]
     // the newest declaration may not be in force yet: the one before it counts too
-    .filter(([, d]) => d.slice(0, 2).some((x) => x.bp >= MIN_SHARE_BP))
+    .filter(([, d]) => d.slice(0, 2).some(listed))
     .map(([address, d]) => {
       const s = old.get(address) ?? { address, terms: [], readAt: 0 };
       // a new declaration: the terms are read again (the old ones show meanwhile)
