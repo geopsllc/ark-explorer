@@ -184,6 +184,7 @@ export function mapSnapshotValidator(v: any): Delegate {
     registrationHeight: v.registration_height,
     seated: !!v.seated,
     selfFundedBp: v.self_funded_bp,
+    payouts: v.payouts ? { intervals: Number(v.payouts.intervals ?? 0), expected: String(v.payouts.expected ?? "0"), credited: String(v.payouts.credited ?? "0") } : null,
   };
 }
 

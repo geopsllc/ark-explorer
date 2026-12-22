@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { flushSync, onMount } from "svelte";
   import Header from "./components/Header.svelte";
   import Delegates from "./pages/Delegates.svelte";
   import Blocks from "./pages/Blocks.svelte";
@@ -23,6 +23,8 @@
   onMount(() => {
     startRouter();
     ready = true;
+    // the shares page shows no blocks: its own request goes ahead of theirs (one heavy read at a time)
+    if (route.parts[0] === "shares") flushSync();
     startDirectory();
     startKnown();
     startLive();

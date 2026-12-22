@@ -97,6 +97,8 @@ export interface Delegate {
   seated?: boolean;
   /** share of its own vote weight the validator funds itself (basis points) */
   selfFundedBp?: number;
+  /** what its voters were owed and paid over the closed intervals of the last 30 days; null when none closed */
+  payouts?: { intervals: number; expected: string; credited: string } | null;
 }
 
 export interface Wallet {

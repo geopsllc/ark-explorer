@@ -1,29 +1,28 @@
 /**
- * What validators declare and pay to their voters, from the indexer's own measurement
- * (heartwood-core docs/spec/indexer.md section 6). Nothing is crawled or estimated here:
+ * What validators declare and pay to their voters, for the same few requests however many share:
  *
  * - terms are on the chain: a SHARE_DECLARE names the share, the interval (1 or 7 days) and the payout
- *   address, and takes effect at the first interval start at least 24 hours later;
- * - for every interval that ended, /validator/sharing says what the voters were owed (`expected`) and
- *   what they were paid for it (`credited`). An interval may be paid until one more interval has
- *   passed (`settling`); after that it is `closed` and its figures are final.
+ *   address, and takes effect at the first interval start at least 24 hours later. All declarations
+ *   come newest first, 100 per request; a returning visitor reads only the new ones;
+ * - what was paid comes with the validator list every page reads (/validator/snapshot `payouts`): what
+ *   voters were owed and paid over the closed intervals of the last 30 days, all validators at once.
  *
- * Requests: every declaration (1 request per 100 of them), then for each validator shown its terms
- * (once per declaration, cached) and its measurement (cached for REFRESH_MS). While the page is open a
- * validator's measurement is read again when its payout address pays, so a payout shows within a minute.
+ * Only the row a visitor opens is read on its own: its exact terms and its intervals one by one
+ * (heartwood-core docs/spec/indexer.md section 6). An interval may be paid until one more interval has
+ * passed (`settling`); after that it is `closed` and its figures are final.
  */
 import { indexer } from "./api";
-import { onNewBlocks } from "./live.svelte";
+import { chain, roundFirstSlot } from "./chain";
+import { live, onNewBlocks } from "./live.svelte";
 import { STORE } from "./site";
 import { load, save } from "./storage";
-import type { Block, Transaction } from "./types";
+import type { Block, Delegate, Transaction } from "./types";
 
 /** Listed: at least this share, paid daily (the other choice is weekly), as on the other explorers. */
 export const MIN_SHARE_BP = 5000;
 export const listed = (t: { bp: number; days: number }) => t.bp >= MIN_SHARE_BP && t.days === 1;
 const REFRESH_MS = 10 * 60_000;
-/** A payout can take several transactions over a few blocks: read once they are likely all in. */
-const PAYOUT_SETTLE_MS = 30_000;
+const DETAIL_TTL = 2 * 60_000;
 const DAY_MS = 86_400_000;
 
 export interface Terms {
@@ -33,154 +32,115 @@ export interface Terms {
   /** the declaring transaction */
   height: number;
   txId: string;
-  declaredMs: number;
-  fromMs: number;
+  /** exact times, known once the row was opened (worked out from the height until then) */
+  declaredMs?: number;
+  fromMs?: number;
 }
 export interface Interval {
   startMs: number;
   endMs: number;
   closed: boolean;
-  bp: number;
   pool: string;
   expected: string;
   credited: string;
 }
 export interface Sharer {
   address: string;
-  /** every declaration, oldest first; empty until read */
+  /** every declaration, oldest first */
   terms: Terms[];
-  /** newest first; undefined until read */
+}
+export interface Detail {
   intervals?: Interval[];
   readAt: number;
+  error?: string;
 }
 
-export const shares = $state({ list: [] as Sharer[], loaded: false });
+export const shares = $state({ list: [] as Sharer[], loaded: false, details: {} as Record<string, Detail> });
 
-const key = () => `${STORE}:shares`;
-const persist = () => save(key(), $state.snapshot(shares.list));
+const key = () => `${STORE}:declared-shares`;
 
-/** Every declaration, newest first, by validator. */
-async function declarations(signal?: AbortSignal): Promise<Map<string, { height: number; bp: number; days: number }[]>> {
-  const out = new Map<string, { height: number; bp: number; days: number }[]>();
-  for (let offset = 0; offset < 5000; ) {
-    const r = await indexer("/search/transactions", { type: "SHARE_DECLARE", offset, limit: 100 }, "interactive", signal);
-    for (const e of (r.transactions ?? []) as any[]) {
-      const m = e.transaction?.metadata ?? {};
-      if (!m.sender) continue;
-      const list = out.get(m.sender) ?? [];
-      list.push({ height: Number(e.block_identifier?.index ?? 0), bp: Number(m.body?.share_basis_points ?? 0), days: Number(m.body?.interval_days ?? 0) });
-      out.set(m.sender, list);
-    }
-    if (r.next_offset === undefined || r.next_offset === null) break;
-    offset = Number(r.next_offset);
-  }
-  return out;
-}
+/** The last complete read: a new one stops at the first declaration in it. */
+let whole: Sharer[] = [];
 
-async function readTerms(address: string, signal?: AbortSignal): Promise<Terms[]> {
-  const out: Terms[] = [];
-  for (let offset = 0; offset < 1000; ) {
-    const r = await indexer("/validator/terms", { validator_identifier: { address }, offset, limit: 100 }, "interactive", signal);
-    for (const t of (r.terms ?? []) as any[])
-      out.push({
-        bp: Number(t.share_basis_points),
-        days: Number(t.interval_days),
-        payout: String(t.payout_address),
-        height: Number(t.block_identifier?.index ?? 0),
-        txId: String(t.transaction_identifier?.hash ?? ""),
-        declaredMs: Number(t.timestamp),
-        fromMs: Number(t.effective_from_ms),
-      });
-    if (r.next_offset === undefined || r.next_offset === null) break;
-    offset = Number(r.next_offset);
-  }
-  return out;
-}
-
-async function readIntervals(address: string, signal?: AbortSignal): Promise<Interval[]> {
-  const r = await indexer("/validator/sharing", { validator_identifier: { address }, window_days: 30, limit: 14 }, "interactive", signal);
-  return ((r.intervals ?? []) as any[]).map((i) => ({
-    startMs: Number(i.start_ms),
-    endMs: Number(i.end_ms),
-    closed: i.state === "closed",
-    bp: Number(i.terms?.share_basis_points ?? 0),
-    pool: String(i.pool ?? "0"),
-    expected: String(i.expected ?? "0"),
-    credited: String(i.credited ?? "0"),
-  }));
-}
-
-/**
- * Read the declarations, then what is missing or old for each validator `wanted` keeps (the page only
- * shows seated ones). Rows fill in as their figures arrive; the cached ones show at once.
- */
-export async function loadShares(wanted: (address: string) => boolean, signal?: AbortSignal) {
+/** Read the declarations newer than the known ones; the rows show after the first page. */
+export async function loadShares(signal?: AbortSignal) {
   if (!shares.list.length) {
     const cached = load<Sharer[]>(key());
     if (cached?.length) {
-      shares.list = cached;
+      shares.list = whole = cached;
       shares.loaded = true;
     }
   }
-  const declared = await declarations(signal);
-  const old = new Map(shares.list.map((s) => [s.address, s]));
-  shares.list = [...declared]
-    // the newest declaration may not be in force yet: the one before it counts too
-    .filter(([, d]) => d.slice(0, 2).some(listed))
-    .map(([address, d]) => {
-      const s = old.get(address) ?? { address, terms: [], readAt: 0 };
-      // a new declaration: the terms are read again (the old ones show meanwhile)
-      return s.terms.at(-1)?.height === d[0].height ? s : { ...s, readAt: 0 };
-    });
-  let failed: unknown;
-  const fail = (e: unknown) => void (failed = e);
-  const due = shares.list.filter((s) => wanted(s.address) && Date.now() - s.readAt > REFRESH_MS);
-  // the terms are quick to read and enough for a row; the measurements are read one at a time
-  await Promise.all(
-    due.map(async (s) => {
-      if (s.terms.at(-1)?.height !== declared.get(s.address)![0].height) s.terms = await readTerms(s.address, signal);
-    }).map((p) => p.catch(fail)),
-  );
-  if (signal?.aborted) return;
-  shares.loaded = true;
-  await Promise.all(
-    due.map(async (s) => {
-      if (!s.terms.length) return;
-      s.intervals = await readIntervals(s.address, signal);
-      s.readAt = Date.now();
-    }).map((p) => p.catch(fail)),
-  );
-  if (signal?.aborted) return;
-  persist();
-  if (failed) throw failed;
+  const before = whole;
+  const known = new Set(before.flatMap((s) => s.terms.map((t) => t.txId)));
+  const found: { address: string; terms: Terms }[] = [];
+  const show = () => {
+    const by = new Map(before.map((s) => [s.address, [...s.terms]]));
+    for (const f of found) by.set(f.address, [...(by.get(f.address) ?? []), f.terms]);
+    shares.list = [...by].map(([address, terms]) => ({ address, terms: terms.sort((a, b) => a.height - b.height) }));
+    shares.loaded = true;
+  };
+  for (let offset = 0; ; ) {
+    const r = await indexer("/search/transactions", { type: "SHARE_DECLARE", offset, limit: 100 }, "interactive", signal);
+    let reached = false;
+    for (const e of (r.transactions ?? []) as any[]) {
+      const m = e.transaction?.metadata ?? {};
+      const txId = String(e.transaction?.transaction_identifier?.hash ?? "");
+      if (known.has(txId)) {
+        reached = true;
+        continue;
+      }
+      if (!m.sender || !m.body) continue;
+      known.add(txId);
+      const terms = { bp: Number(m.body.share_basis_points ?? 0), days: Number(m.body.interval_days ?? 1), payout: String(m.body.payout ?? ""), height: Number(e.block_identifier?.index ?? 0), txId };
+      found.push({ address: String(m.sender), terms });
+    }
+    if (found.length || !shares.loaded) show();
+    if (reached || r.next_offset === undefined || r.next_offset === null) break;
+    offset = Number(r.next_offset);
+  }
+  whole = $state.snapshot(shares.list);
+  save(key(), whole);
 }
 
-/** Keep the open page current: `reload` on a new declaration, one validator's figures after it pays. */
+/** The opened row: its exact terms and its intervals (2 requests, kept for a few minutes). */
+export async function loadDetail(address: string) {
+  const had = shares.details[address];
+  if (had && Date.now() - had.readAt < DETAIL_TTL) return;
+  shares.details[address] = { ...had, readAt: Date.now(), error: undefined };
+  const who = { validator_identifier: { address } };
+  try {
+    const [terms, sharing] = await Promise.all([
+      indexer("/validator/terms", { ...who, limit: 100 }, "interactive"),
+      indexer("/validator/sharing", { ...who, window_days: 30, limit: 14 }, "interactive"),
+    ]);
+    const s = shares.list.find((x) => x.address === address);
+    for (const t of (terms.terms ?? []) as any[]) {
+      const mine = s?.terms.find((x) => x.txId === t.transaction_identifier?.hash);
+      if (!mine) continue;
+      mine.declaredMs = Number(t.timestamp);
+      mine.fromMs = Number(t.effective_from_ms);
+    }
+    shares.details[address] = {
+      readAt: Date.now(),
+      intervals: ((sharing.intervals ?? []) as any[]).map((i) => ({
+        startMs: Number(i.start_ms),
+        endMs: Number(i.end_ms),
+        closed: i.state === "closed",
+        pool: String(i.pool ?? "0"),
+        expected: String(i.expected ?? "0"),
+        credited: String(i.credited ?? "0"),
+      })),
+    };
+  } catch (e: any) {
+    shares.details[address] = { ...had, readAt: 0, error: e?.message ?? String(e) };
+  }
+}
+
+/** Keep the open page current: `reload` on a new declaration, and now and then. */
 export function followShares(reload: () => void): () => void {
-  const due = new Map<string, ReturnType<typeof setTimeout>>();
   const off = onNewBlocks((_: Block[], txs: Transaction[]) => {
     if (txs.some((t) => t.typeName === "SHARE_DECLARE")) setTimeout(reload, 3000);
-    for (const t of txs) {
-      if (t.typeName !== "TRANSFER") continue;
-      for (const s of shares.list) {
-        if (!s.terms.some((x) => x.payout === t.sender) || due.has(s.address)) continue;
-        due.set(
-          s.address,
-          setTimeout(() => {
-            due.delete(s.address);
-            readIntervals(s.address)
-              .then((i) => {
-                const row = shares.list.find((x) => x.address === s.address);
-                if (!row) return;
-                row.intervals = i;
-                row.readAt = Date.now();
-                persist();
-              })
-              .catch(() => {});
-          }, PAYOUT_SETTLE_MS),
-        );
-      }
-    }
   });
   const timer = setInterval(() => {
     if (!document.hidden) reload();
@@ -188,19 +148,35 @@ export function followShares(reload: () => void): () => void {
   return () => {
     off();
     clearInterval(timer);
-    for (const t of due.values()) clearTimeout(t);
   };
 }
 
 // ---------- what the figures say ----------
 
-const sum = (list: Interval[], f: "pool" | "expected" | "credited") => list.reduce((n, i) => n + BigInt(i[f]), 0n);
 const ratio = (a: bigint, b: bigint) => (b > 0n ? Number((a * 1_000_000n) / b) / 1_000_000 : 1);
 /** paid in full, but for dust the operator's rounding leaves */
 const FULL = 0.995;
 
-/** loading: payouts not read yet; paying: pays; new: nothing measured yet; late: missed its last payout; dark: pays nothing any more */
-export type State = "loading" | "paying" | "new" | "late" | "dark";
+/**
+ * When a declaration takes effect. Its block's time is worked out from its height: counted from the
+ * block that opened the current round, at the network's own pace so far (missed slots are few, so this
+ * is minutes off at most, and it only matters within minutes of an interval's start).
+ */
+export function effectiveMs(t: Terms): number {
+  if (t.fromMs) return t.fromMs;
+  const slotMs = chain.blocktime * 1000;
+  const r = live.roster;
+  let slot = t.height;
+  if (r?.firstHeight) {
+    const at = roundFirstSlot(r.round);
+    slot = at - (r.firstHeight - t.height) * (at / r.firstHeight);
+  }
+  const step = t.days * DAY_MS;
+  return chain.epochMs + Math.ceil((slot * slotMs + DAY_MS) / step) * step;
+}
+
+/** paying; new: no interval closed yet; none: owed for closed intervals and paid nothing */
+export type State = "paying" | "new" | "none";
 
 export interface Reading {
   /** in force now, or the first that will be */
@@ -210,44 +186,27 @@ export interface Reading {
   /** the terms have not started yet */
   starts: boolean;
   state: State;
-  /** share of what they are owed that voters were paid, 0..1, over the last week or so; null: not measured yet */
+  /** of what voters were owed in the last 30 days, the part they were paid (0..1); null: not known */
   paid: number | null;
-  /** intervals measured for `paid` */
+  /** closed intervals `paid` is over */
   measured: number;
-  /** end of the newest interval paid in full (ms), 0 if none */
-  paidUpTo: number;
-  /** of everything forged in the measured intervals, the part voters were paid (0..1) */
-  ofForged: number | null;
 }
 
-/** Everything the page shows about a validator's sharing, or null while its terms are not known. */
-export function reading(s: Sharer, now: number): Reading | null {
+/** Everything the table shows about a validator's sharing. */
+export function reading(s: Sharer, payouts: Delegate["payouts"], now: number): Reading | null {
   if (!s.terms.length) return null;
-  const inForce = s.terms.filter((t) => t.fromMs <= now).at(-1);
+  const inForce = s.terms.filter((t) => effectiveMs(t) <= now).at(-1);
   const coming = s.terms.at(-1)!;
-  const terms = inForce ?? coming;
-  const owing = (s.intervals ?? []).filter((i) => BigInt(i.expected) > 0n);
-  const closed = owing.filter((i) => i.closed);
-  const open = owing.filter((i) => !i.closed);
-  const paidIn = (i: Interval) => ratio(BigInt(i.credited), BigInt(i.expected));
-  // an interval that can still be paid counts once it is, or while there is nothing else to go by
-  const base = owing.filter((i) => i.closed || paidIn(i) >= FULL).slice(0, terms.days === 1 ? 7 : 4);
-  const measured = base.length ? base : open.filter((i) => BigInt(i.credited) > 0n);
-  const paidNow = open.some((i) => BigInt(i.credited) > 0n);
-  const missed = (i: Interval | undefined) => !!i && BigInt(i.credited) === 0n;
-  let state: State = "paying";
-  if (!s.intervals) state = "loading";
-  else if (!closed.length) state = paidNow ? "paying" : "new";
-  else if (missed(closed[0]) && !paidNow) state = closed.length === 1 || missed(closed[1]) ? "dark" : "late";
+  const owed = BigInt(payouts?.expected ?? 0);
+  const paid = payouts && owed > 0n ? ratio(BigInt(payouts.credited), owed) : null;
   return {
-    terms,
+    terms: inForce ?? coming,
     next: inForce && coming !== inForce ? coming : undefined,
     starts: !inForce,
-    state,
-    paid: measured.length ? ratio(sum(measured, "credited"), sum(measured, "expected")) : null,
-    measured: measured.length,
-    paidUpTo: owing.find((i) => paidIn(i) >= FULL)?.endMs ?? 0,
-    ofForged: measured.length ? ratio(sum(measured, "credited"), sum(measured, "pool")) : null,
+    // `payouts` is undefined until the validator list is read, null when nothing closed yet
+    state: paid === 0 ? "none" : payouts === null && inForce ? "new" : "paying",
+    paid,
+    measured: payouts?.intervals ?? 0,
   };
 }
 

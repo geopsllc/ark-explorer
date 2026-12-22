@@ -36,6 +36,7 @@ import {
   roundOfSlot,
   slotOf,
   type RoundOrder,
+  type Seat,
 } from "./chain";
 import { mapBlock, mapSummary, ROOT_ASSET } from "./ice";
 import { addBlock, emptyRound, type RoundInfo } from "./roundview";
@@ -66,6 +67,8 @@ export const live = $state({
   txs: [] as Transaction[],
   /** the round of the current slot (by the clock, not by the tip) */
   round: null as RoundInfo | null,
+  /** the seats as first read, in before the blocks and the validator list; set once the chain's settings are too */
+  roster: null as { round: number; firstHeight: number; seats: Seat[] } | null,
   status: "connecting" as LiveStatus,
   error: "",
   leader: true,
@@ -376,11 +379,10 @@ async function supply() {
 }
 
 async function resync() {
-  const [r] = await Promise.all([
-    indexer("/search/blocks", { limit: 100 }, "interactive"),
-    currentRound("interactive"),
-    config().catch(() => {}),
-  ]);
+  const seats = Promise.all([currentRound("interactive"), config().catch(() => {})]).then(([o]) => {
+    live.roster = { round: o.round, firstHeight: o.firstHeight, seats: o.seats };
+  });
+  const [r] = await Promise.all([indexer("/search/blocks", { limit: 100 }, "interactive"), seats]);
   const tip = Number(r.block_identifier?.index ?? 0);
   const blocks = ((r.blocks ?? []) as any[]).map((b) => mapSummary(b, tip));
   live.tip = null;
