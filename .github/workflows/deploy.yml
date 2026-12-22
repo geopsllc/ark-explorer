@@ -9,7 +9,8 @@
 #   CLOUDFLARE_ACCOUNT_ID  your Cloudflare account ID
 # Repository variables (optional; named ROOT_* so they never mix with the other branches'):
 #   ROOT_PAGES_PROJECT   Cloudflare Pages project name (default: root-explorer)
-#   ROOT_CUSTOM_DOMAIN   domain to serve the explorer on (default: root.geops.net; "none" to skip)
+#   ROOT_CUSTOM_DOMAIN   domain(s) to serve the explorer on, separated by spaces, the main one first
+#                        (default: root.geops.net telum.cc; "none" to skip)
 #
 # Without the secrets (e.g. in a fork) the build still runs and the deploy steps are skipped.
 name: Deploy (Root Explorer, IceRoot testnet)
@@ -30,7 +31,7 @@ concurrency:
 
 env:
   PAGES_PROJECT: ${{ vars.ROOT_PAGES_PROJECT || 'root-explorer' }}
-  CUSTOM_DOMAIN: ${{ vars.ROOT_CUSTOM_DOMAIN || 'root.geops.net' }}
+  CUSTOM_DOMAINS: ${{ vars.ROOT_CUSTOM_DOMAIN || 'root.geops.net telum.cc' }}
 
 jobs:
   build:
@@ -99,8 +100,8 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy dist --project-name=${{ env.PAGES_PROJECT }} --branch=root --commit-dirty=true
 
-      - name: Attach the custom domain and its DNS record
-        if: steps.secrets.outputs.ok == 'true' && env.CUSTOM_DOMAIN != 'none'
+      - name: Attach the custom domains and their DNS records
+        if: steps.secrets.outputs.ok == 'true' && env.CUSTOM_DOMAINS != 'none'
         run: |
           api="https://api.cloudflare.com/client/v4"
           project="accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT"
@@ -119,39 +120,42 @@ jobs:
 
           target=$(cf GET "$project" | jq -r .subdomain) || fail "Cannot read the Pages project (token needs Account > Cloudflare Pages > Edit)."
 
-          # 1. the domain on the Pages project (idempotent)
-          if cf GET "$project/domains/$CUSTOM_DOMAIN" > /dev/null 2>&1; then
-            echo "$CUSTOM_DOMAIN is already attached"
-          else
-            cf POST "$project/domains" "{\"name\":\"$CUSTOM_DOMAIN\"}" > /dev/null \
-              || fail "Cannot attach $CUSTOM_DOMAIN to the Pages project (see the error above)."
-            echo "Attached $CUSTOM_DOMAIN"
-          fi
+          for CUSTOM_DOMAIN in $CUSTOM_DOMAINS; do
+            # 1. the domain on the Pages project (idempotent)
+            if cf GET "$project/domains/$CUSTOM_DOMAIN" > /dev/null 2>&1; then
+              echo "$CUSTOM_DOMAIN is already attached"
+            else
+              cf POST "$project/domains" "{\"name\":\"$CUSTOM_DOMAIN\"}" > /dev/null \
+                || fail "Cannot attach $CUSTOM_DOMAIN to the Pages project (see the error above)."
+              echo "Attached $CUSTOM_DOMAIN"
+            fi
 
-          # 2. a proxied CNAME to the project's pages.dev name, in the zone that holds the domain
-          zone=""; name="$CUSTOM_DOMAIN"
-          while [ -z "$zone" ] && [[ "$name" == *.* ]]; do
-            zones=$(cf GET "zones?name=$name") || fail "Cannot list zones (token needs Zone > Zone > Read for $name)."
-            zone=$(jq -r '.[0].id // empty' <<<"$zones")
-            [ -z "$zone" ] && name="${name#*.}"
+            # 2. a proxied CNAME to the project's pages.dev name, in the zone that holds the domain
+            zone=""; name="$CUSTOM_DOMAIN"
+            while [ -z "$zone" ] && [[ "$name" == *.* ]]; do
+              zones=$(cf GET "zones?name=$name") || fail "Cannot list zones (token needs Zone > Zone > Read for $name)."
+              zone=$(jq -r '.[0].id // empty' <<<"$zones")
+              [ -z "$zone" ] && name="${name#*.}"
+            done
+            if [ -z "$zone" ]; then
+              echo "::warning::No Cloudflare zone found for $CUSTOM_DOMAIN; create a CNAME $CUSTOM_DOMAIN -> $target yourself."
+              continue
+            fi
+            records=$(cf GET "zones/$zone/dns_records?name=$CUSTOM_DOMAIN") || fail "Cannot read DNS records (token needs Zone > DNS > Edit)."
+            # only a record that says where the site is: mail (MX) and TXT records on the same name stay
+            record=$(jq -r 'map(select(.type == "A" or .type == "AAAA" or .type == "CNAME")) | .[0].id // empty' <<<"$records")
+            body="{\"type\":\"CNAME\",\"name\":\"$CUSTOM_DOMAIN\",\"content\":\"$target\",\"proxied\":true,\"comment\":\"root-explorer (Cloudflare Pages)\"}"
+            if [ -n "$record" ]; then
+              cf PUT "zones/$zone/dns_records/$record" "$body" > /dev/null || fail "Cannot update the DNS record (token needs Zone > DNS > Edit)."
+              echo "Updated DNS record $CUSTOM_DOMAIN -> $target"
+            else
+              cf POST "zones/$zone/dns_records" "$body" > /dev/null || fail "Cannot create the DNS record (token needs Zone > DNS > Edit)."
+              echo "Created DNS record $CUSTOM_DOMAIN -> $target"
+            fi
           done
-          if [ -z "$zone" ]; then
-            echo "::warning::No Cloudflare zone found for $CUSTOM_DOMAIN; create a CNAME $CUSTOM_DOMAIN -> $target yourself."
-            exit 0
-          fi
-          records=$(cf GET "zones/$zone/dns_records?name=$CUSTOM_DOMAIN") || fail "Cannot read DNS records (token needs Zone > DNS > Edit)."
-          record=$(jq -r '.[0].id // empty' <<<"$records")
-          body="{\"type\":\"CNAME\",\"name\":\"$CUSTOM_DOMAIN\",\"content\":\"$target\",\"proxied\":true,\"comment\":\"root-explorer (Cloudflare Pages)\"}"
-          if [ -n "$record" ]; then
-            cf PUT "zones/$zone/dns_records/$record" "$body" > /dev/null || fail "Cannot update the DNS record (token needs Zone > DNS > Edit)."
-            echo "Updated DNS record $CUSTOM_DOMAIN -> $target"
-          else
-            cf POST "zones/$zone/dns_records" "$body" > /dev/null || fail "Cannot create the DNS record (token needs Zone > DNS > Edit)."
-            echo "Created DNS record $CUSTOM_DOMAIN -> $target"
-          fi
 
       - name: Site URL
         id: url
         run: |
-          if [ "$CUSTOM_DOMAIN" != "none" ]; then echo "url=https://$CUSTOM_DOMAIN" >> "$GITHUB_OUTPUT"
+          if [ "$CUSTOM_DOMAINS" != "none" ]; then echo "url=https://${CUSTOM_DOMAINS%% *}" >> "$GITHUB_OUTPUT"
           else echo "url=https://$PAGES_PROJECT.pages.dev" >> "$GITHUB_OUTPUT"; fi
