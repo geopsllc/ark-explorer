@@ -231,7 +231,7 @@
                       <div>
                         {pctOf(r.terms.bp)}% declared
                         {#if r.paid !== null}<span class="faint">· voters were paid <span class={inFull(r.paid) ? "green" : "warn"}>{(Math.floor(r.paid * 1000) / 10).toFixed(r.paid >= 1 ? 0 : 1)}%</span> of it over {r.measured} payout{r.measured > 1 ? "s" : ""}</span>
-                        {:else}<span class="faint">· no payout measured yet</span>{/if}
+                        {:else}<span class="faint">· {r.state === "loading" ? "reading its payouts…" : "no payout measured yet"}</span>{/if}
                       </div>
                       {#if r.ofForged !== null}
                         <div class="k">Split of forged</div>

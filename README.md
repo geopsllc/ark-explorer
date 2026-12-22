@@ -4,7 +4,7 @@ A fast, lightweight, self-hostable live block explorer for the **IceRoot testnet
 once, copy the `dist/` folder to any webserver, done. There is no backend or database to run; every visitor's browser
 reads the public IceRoot API (`api-testnet.iceroot.com`, relay and indexer) directly.
 
-Live instance: **https://root.geops.net**
+Live instance: **https://root.telum.cc**
 
 This is the `root` branch of [ARK Explorer](https://github.com/geopsllc/ark-explorer), the same explorer as
 `ark-mainnet` (https://ark.geops.net) and `mainsail` (https://mainsail.geops.net), ported to IceRoot. Each network gets

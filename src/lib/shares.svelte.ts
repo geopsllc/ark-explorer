@@ -133,22 +133,24 @@ export async function loadShares(wanted: (address: string) => boolean, signal?: 
       return s.terms.at(-1)?.height === d[0].height ? s : { ...s, readAt: 0 };
     });
   let failed: unknown;
+  const fail = (e: unknown) => void (failed = e);
+  const due = shares.list.filter((s) => wanted(s.address) && Date.now() - s.readAt > REFRESH_MS);
+  // the terms are quick to read and enough for a row; the measurements are read one at a time
   await Promise.all(
-    shares.list
-      .filter((s) => wanted(s.address) && Date.now() - s.readAt > REFRESH_MS)
-      .map(async (s) => {
-        try {
-          const newest = declared.get(s.address)![0].height;
-          if (s.terms.at(-1)?.height !== newest) s.terms = await readTerms(s.address, signal);
-          s.intervals = await readIntervals(s.address, signal);
-          s.readAt = Date.now();
-        } catch (e) {
-          failed = e;
-        }
-      }),
+    due.map(async (s) => {
+      if (s.terms.at(-1)?.height !== declared.get(s.address)![0].height) s.terms = await readTerms(s.address, signal);
+    }).map((p) => p.catch(fail)),
   );
   if (signal?.aborted) return;
   shares.loaded = true;
+  await Promise.all(
+    due.map(async (s) => {
+      if (!s.terms.length) return;
+      s.intervals = await readIntervals(s.address, signal);
+      s.readAt = Date.now();
+    }).map((p) => p.catch(fail)),
+  );
+  if (signal?.aborted) return;
   persist();
   if (failed) throw failed;
 }
@@ -197,8 +199,8 @@ const ratio = (a: bigint, b: bigint) => (b > 0n ? Number((a * 1_000_000n) / b) /
 /** paid in full, but for dust the operator's rounding leaves */
 const FULL = 0.995;
 
-/** paid: pays; new: nothing measured yet; late: missed its last payout; dark: pays nothing any more */
-export type State = "paying" | "new" | "late" | "dark";
+/** loading: payouts not read yet; paying: pays; new: nothing measured yet; late: missed its last payout; dark: pays nothing any more */
+export type State = "loading" | "paying" | "new" | "late" | "dark";
 
 export interface Reading {
   /** in force now, or the first that will be */
@@ -234,7 +236,8 @@ export function reading(s: Sharer, now: number): Reading | null {
   const paidNow = open.some((i) => BigInt(i.credited) > 0n);
   const missed = (i: Interval | undefined) => !!i && BigInt(i.credited) === 0n;
   let state: State = "paying";
-  if (!closed.length) state = paidNow ? "paying" : "new";
+  if (!s.intervals) state = "loading";
+  else if (!closed.length) state = paidNow ? "paying" : "new";
   else if (missed(closed[0]) && !paidNow) state = closed.length === 1 || missed(closed[1]) ? "dark" : "late";
   return {
     terms,
