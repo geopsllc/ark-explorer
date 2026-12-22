@@ -98,7 +98,7 @@ rules are needed and it works at a domain root or in a sub-folder. Detail pages 
 `/#/addresses/<address>` and `/#/blocks/<hash or number>`, and, where the server answers unknown paths with
 `index.html`, to the same paths without `#`.
 
-Recommended: serve it over HTTPS, cache `assets/` for a long time, but not `index.html`.
+Recommended: serve it over HTTPS, cache `static/` for a long time (if your server answers 404 for a missing file), but not `index.html`.
 
 ### Settings
 

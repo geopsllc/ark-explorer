@@ -8,5 +8,6 @@ export default defineConfig({
   plugins: [svelte()],
   server: { port: 1450, strictPort: true },
   preview: { port: 1451, strictPort: true },
-  build: { target: "es2020", assetsInlineLimit: 0 },
+  // "static", not the default "assets": see public/_headers
+  build: { assetsDir: "static", target: "es2020", assetsInlineLimit: 0 },
 });
