@@ -153,36 +153,46 @@ jobs:
 
           target=$(cf GET "$project" | jq -r .subdomain) || fail "Cannot read the Pages project (token needs Account > Cloudflare Pages > Edit)."
 
-          # 1. the domain on the Pages project (idempotent)
-          if cf GET "$project/domains/$CUSTOM_DOMAIN" > /dev/null 2>&1; then
-            echo "$CUSTOM_DOMAIN is already attached"
-          else
-            cf POST "$project/domains" "{\"name\":\"$CUSTOM_DOMAIN\"}" > /dev/null \
-              || fail "Cannot attach $CUSTOM_DOMAIN to the Pages project (see the error above)."
-            echo "Attached $CUSTOM_DOMAIN"
-          fi
+          for domain in $CUSTOM_DOMAIN; do
+            # 1. what the domain points at now. Existing DNS records are never changed or removed: one that
+            #    points elsewhere stops the deploy here, and mail (MX) and TXT records do not matter
+            zone=""; name="$domain"
+            while [ -z "$zone" ] && [[ "$name" == *.* ]]; do
+              zones=$(cf GET "zones?name=$name") || fail "Cannot list zones (token needs Zone > Zone > Read for $name)."
+              zone=$(jq -r '.[0].id // empty' <<<"$zones")
+              [ -z "$zone" ] && name="${name#*.}"
+            done
+            now=""
+            if [ -n "$zone" ]; then
+              records=$(cf GET "zones/$zone/dns_records?name=$domain&per_page=100") || fail "Cannot read DNS records (token needs Zone > DNS > Edit)."
+              now=$(jq -r 'map(select(.type == "A" or .type == "AAAA" or .type == "CNAME") | .content) | join(", ")' <<<"$records")
+              if [ -n "$now" ] && [ "$now" != "$target" ]; then
+                echo "::error::$domain already points at $now, not at $target. Nothing was changed; remove that record yourself if this site should take the domain over."
+                exit 1
+              fi
+            fi
 
-          # 2. a proxied CNAME to the project's pages.dev name, in the zone that holds the domain
-          zone=""; name="$CUSTOM_DOMAIN"
-          while [ -z "$zone" ] && [[ "$name" == *.* ]]; do
-            zones=$(cf GET "zones?name=$name") || fail "Cannot list zones (token needs Zone > Zone > Read for $name)."
-            zone=$(jq -r '.[0].id // empty' <<<"$zones")
-            [ -z "$zone" ] && name="${name#*.}"
+            # 2. the domain on the Pages project
+            if cf GET "$project/domains/$domain" > /dev/null 2>&1; then
+              echo "$domain is already attached"
+            else
+              cf POST "$project/domains" "{\"name\":\"$domain\"}" > /dev/null \
+                || fail "Cannot attach $domain to the Pages project (see the error above)."
+              echo "Attached $domain"
+            fi
+
+            # 3. a proxied CNAME to the project's pages.dev name, if the domain has no record yet
+            if [ -z "$zone" ]; then
+              echo "::warning::No Cloudflare zone found for $domain; create a CNAME $domain -> $target yourself."
+            elif [ -n "$now" ]; then
+              echo "$domain already points at $target"
+            else
+              cf POST "zones/$zone/dns_records" \
+                "{\"type\":\"CNAME\",\"name\":\"$domain\",\"content\":\"$target\",\"proxied\":true,\"comment\":\"ark-explorer mainsail (Cloudflare Pages)\"}" > /dev/null \
+                || fail "Cannot create the DNS record (token needs Zone > DNS > Edit)."
+              echo "Created DNS record $domain -> $target"
+            fi
           done
-          if [ -z "$zone" ]; then
-            echo "::warning::No Cloudflare zone found for $CUSTOM_DOMAIN; create a CNAME $CUSTOM_DOMAIN -> $target yourself."
-            exit 0
-          fi
-          records=$(cf GET "zones/$zone/dns_records?name=$CUSTOM_DOMAIN") || fail "Cannot read DNS records (token needs Zone > DNS > Edit)."
-          record=$(jq -r '.[0].id // empty' <<<"$records")
-          body="{\"type\":\"CNAME\",\"name\":\"$CUSTOM_DOMAIN\",\"content\":\"$target\",\"proxied\":true,\"comment\":\"ark-explorer mainsail (Cloudflare Pages)\"}"
-          if [ -n "$record" ]; then
-            cf PUT "zones/$zone/dns_records/$record" "$body" > /dev/null || fail "Cannot update the DNS record (token needs Zone > DNS > Edit)."
-            echo "Updated DNS record $CUSTOM_DOMAIN -> $target"
-          else
-            cf POST "zones/$zone/dns_records" "$body" > /dev/null || fail "Cannot create the DNS record (token needs Zone > DNS > Edit)."
-            echo "Created DNS record $CUSTOM_DOMAIN -> $target"
-          fi
 
       - name: Site URL
         id: url
