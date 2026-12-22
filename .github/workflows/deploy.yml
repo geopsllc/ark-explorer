@@ -10,7 +10,7 @@
 # Repository variables (optional; named ROOT_* so they never mix with the other branches'):
 #   ROOT_PAGES_PROJECT   Cloudflare Pages project name (default: root-explorer)
 #   ROOT_CUSTOM_DOMAIN   domain(s) to serve the explorer on, separated by spaces, the main one first
-#                        (default: root.geops.net telum.cc; "none" to skip)
+#                        (default: root.geops.net root.telum.cc; "none" to skip)
 #
 # Without the secrets (e.g. in a fork) the build still runs and the deploy steps are skipped.
 name: Deploy (Root Explorer, IceRoot testnet)
@@ -31,7 +31,7 @@ concurrency:
 
 env:
   PAGES_PROJECT: ${{ vars.ROOT_PAGES_PROJECT || 'root-explorer' }}
-  CUSTOM_DOMAINS: ${{ vars.ROOT_CUSTOM_DOMAIN || 'root.geops.net telum.cc' }}
+  CUSTOM_DOMAINS: ${{ vars.ROOT_CUSTOM_DOMAIN || 'root.geops.net root.telum.cc' }}
 
 jobs:
   build:
@@ -160,6 +160,34 @@ jobs:
               echo "Created DNS record $domain -> $target"
             fi
           done
+
+      # ONE-TIME: undo the test on the bare telum.cc; deletes only the record this workflow created
+      - name: Take the site off telum.cc
+        if: steps.secrets.outputs.ok == 'true'
+        run: |
+          api="https://api.cloudflare.com/client/v4"
+          project="accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT"
+          cf() {
+            local out
+            out=$(curl -s -X "$1" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" "$api/$2")
+            [ "$(jq -r '.success' <<<"$out" 2>/dev/null)" = "true" ] || { echo "Cloudflare $1 failed: $(jq -c '.errors' <<<"$out" 2>/dev/null)" >&2; return 1; }
+            jq -c '.result' <<<"$out"
+          }
+          target=$(cf GET "$project" | jq -r .subdomain)
+          [ -n "$target" ] && [ "$target" != "null" ]
+          zone=$(cf GET "zones?name=telum.cc" | jq -r '.[0].id // empty')
+          [ -n "$zone" ]
+          records=$(cf GET "zones/$zone/dns_records?name=telum.cc&per_page=100")
+          ids=$(jq -r --arg t "$target" '.[] | select(.name == "telum.cc" and .type == "CNAME" and .content == $t and .comment == "root-explorer (Cloudflare Pages)") | .id' <<<"$records")
+          if cf GET "$project/domains/telum.cc" > /dev/null 2>&1; then
+            cf DELETE "$project/domains/telum.cc" > /dev/null
+            echo "Detached telum.cc from $PAGES_PROJECT"
+          fi
+          for id in $ids; do
+            cf DELETE "zones/$zone/dns_records/$id" > /dev/null
+            echo "Deleted the record telum.cc -> $target"
+          done
+          echo "Records left on telum.cc: $(cf GET "zones/$zone/dns_records?name=telum.cc&per_page=100" | jq -c 'map(.type)')"
 
       - name: Site URL
         id: url
