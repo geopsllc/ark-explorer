@@ -114,7 +114,7 @@ dist/
 ├── index.html
 ├── favicon.svg
 ├── _headers         ← cache headers for Cloudflare Pages/Netlify (ignored elsewhere)
-└── assets/          ← hashed JS/CSS bundles
+└── static/          ← hashed JS/CSS bundles
 ```
 
 ### Deploy to an existing webserver
@@ -142,14 +142,14 @@ The forms without `#` need the server to answer unknown paths with `index.html` 
 by default; in nginx add `location / { try_files $uri /index.html; }`); `index.html` then redirects to the hash route
 before anything loads.
 
-Recommended but optional: serve it over **HTTPS**. Also cache `assets/` for a long time, but not `index.html`. Example nginx block:
+Recommended but optional: serve it over **HTTPS**. Also cache `static/` for a long time, but not `index.html`. Example nginx block:
 
 ```nginx
 server {
     server_name explorer.example.com;
     root /var/www/mainsail-explorer;
 
-    location /assets/ { add_header Cache-Control "public, max-age=31536000, immutable"; }
+    location /static/ { add_header Cache-Control "public, max-age=31536000, immutable"; }
     location = /index.html { add_header Cache-Control "no-cache"; }
 }
 ```
@@ -160,7 +160,7 @@ Apache: no configuration is needed. To add the same caching, put this `.htaccess
 <FilesMatch "^index\.html$">
   Header set Cache-Control "no-cache"
 </FilesMatch>
-<If "%{REQUEST_URI} =~ m#/assets/#">
+<If "%{REQUEST_URI} =~ m#/static/#">
   Header set Cache-Control "public, max-age=31536000, immutable"
 </If>
 ```

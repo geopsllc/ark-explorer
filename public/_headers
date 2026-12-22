@@ -3,8 +3,10 @@
   Cache-Control: no-cache
 /shares.json
   Cache-Control: no-cache
-/assets/*
-  Cache-Control: public, max-age=31536000, immutable
+# Not "immutable": while a release spreads, Pages answers a script it does not have yet with index.html,
+# and a browser that keeps that shows a blank page. Checked on each load instead (304 when unchanged).
+/static/*
+  Cache-Control: no-cache
 /*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
