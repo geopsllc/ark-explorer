@@ -53,14 +53,28 @@ export const lastCheckRoundOf = (round: number) => {
 
 /**
  * The election rules and the latest check, read at every round start (two small relay reads), so a
- * change of the interval (e.g. from 24 rounds to 3) shows from the next round on.
+ * change of the interval (e.g. from 24 rounds to 3) shows from the next round on. Returns the check of
+ * the running round.
  */
 export async function refreshElection() {
   const [f, e] = await Promise.all([relay("/finality/configuration", {}, "background"), relay("/finality/election", {}, "background")]);
   if (f.election_check_rounds) chain.electionCheckRounds = Number(f.election_check_rounds);
   if (f.seats_per_change) chain.seatsPerChange = Number(f.seats_per_change);
   if (e.checked && e.round) chain.lastCheckRound = Math.max(chain.lastCheckRound, Number(e.round));
+  return e as { round: number; checked?: boolean; change?: SeatChange | null };
 }
+
+/** A swap recorded by the block that opened a check round (addresses). */
+export interface SeatChange {
+  election_height: number;
+  entering: string;
+  leaving: string;
+}
+/**
+ * A recorded swap takes its seat once the check's block is final: two rounds later (all 76 swaps of
+ * the testnet's first 2,484 rounds).
+ */
+export const SWAP_APPLY_ROUNDS = 2;
 
 export const slotMs = (slot: number) => chain.epochMs + slot * chain.blocktime * 1000;
 /** Slot of a time (ms); fractional when `exact` (to place "now" inside a slot). */

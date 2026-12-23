@@ -52,8 +52,9 @@ const sharesFrom = (votes: any): Shares => ((votes ?? []) as any[]).map((v) => [
 const inOrder = (a: Transaction, b: Transaction) => (a.height ?? 0) - (b.height ?? 0) || (a.position ?? 0) - (b.position ?? 0);
 const abs = (v: bigint) => (v < 0n ? -v : v);
 
-/** Blocks went by unseen (the tab was away, a block could not be read): start over. */
-export function lostTrack() {
+/** Blocks up to `tip` went by unseen (the tab was away, a block could not be read): start over. */
+export function lostTrack(tip?: number) {
+  if (tip) seen = tip;
   breaks++;
   rowsFrom = 0;
   known.clear();
@@ -76,10 +77,10 @@ export function noteBlocks(blocks: Block[], txs: Transaction[]): boolean {
   return moving.length > 0;
 }
 
-/** The round's transactions from before the page followed it. */
+/** The round's transactions from before the page followed it (they all pay a fee; block credits do not). */
 async function readRound(first: number) {
   for (let page = 0, offset = 0; page < MAX_PAGES; page++) {
-    const r = await indexer("/search/transactions", { min_block: first, offset, limit: 100 }, "background");
+    const r = await indexer("/search/transactions", { type: "FEE", min_block: first, offset, limit: 100 }, "background");
     for (const e of (r.transactions ?? []) as any[]) {
       const t = mapTx(e.transaction, e.block_identifier?.hash ?? "", Number(e.block_identifier?.index ?? 0));
       if (t.typeName !== "BLOCK") rows.set(t.id, t);
@@ -88,6 +89,9 @@ async function readRound(first: number) {
     offset = Number(r.next_offset);
   }
 }
+
+/** A vote is not counted yet: its lookup failed or has to wait. Ask again shortly. */
+export let votesMissing = false;
 
 export interface Change {
   weight: bigint;
@@ -99,7 +103,13 @@ export interface Change {
  * height `first`. `window` is the live block window; balance moves below `minMove`, and those of accounts
  * that `cannotVote` (validators), are not looked up.
  */
-export async function changesSince(first: number, window: Block[], minMove: bigint, cannotVote: (address: string) => boolean = () => false): Promise<Map<string, Change>> {
+let turn: Promise<unknown> = Promise.resolve();
+export function changesSince(...a: Parameters<typeof read>): ReturnType<typeof read> {
+  const r = turn.then(() => read(...a)); // one at a time: they share the state above
+  turn = r.catch(() => {});
+  return r;
+}
+async function read(first: number, window: Block[], minMove: bigint, cannotVote: (address: string) => boolean = () => false): Promise<Map<string, Change>> {
   if (first !== roundFirst) {
     // the round before is in the official totals now: its votes are how those accounts vote
     for (const t of [...rows.values()].sort(inOrder)) {
@@ -160,6 +170,7 @@ export async function changesSince(first: number, window: Block[], minMove: bigi
       const r = await relay("/account/details", { account_identifier: { address } }, "bulk");
       known.set(address, { height: Number(r.block_identifier?.index ?? 0), shares: sharesFrom(r.vote) });
     });
+  votesMissing = false;
   const failed = (await Promise.allSettled(tasks)).filter((r) => r.status === "rejected").length;
   lookups -= failed; // asked again with the next change
 
@@ -170,9 +181,10 @@ export async function changesSince(first: number, window: Block[], minMove: bigi
   };
   for (const address of new Set([...vote.keys(), ...moved.keys()])) {
     const before = known.get(address)?.shares;
+    const t = vote.get(address);
+    if (t && (!before || !startBalance.has(address))) votesMissing = true;
     if (!before) continue;
     const diff = moved.get(address) ?? 0n;
-    const t = vote.get(address);
     if (!t) {
       for (const [name, bp] of before) add(name, (diff * BigInt(bp)) / 10_000n);
       continue;

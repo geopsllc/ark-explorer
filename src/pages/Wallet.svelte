@@ -11,7 +11,7 @@
   import { indexer, notFound, relay } from "../lib/api";
   import { attachTimes } from "../lib/blocktimes";
   import { chain } from "../lib/chain";
-  import { live, onNewBlocks } from "../lib/live.svelte";
+  import { live, onGap, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { delegateByName, delegateByPk, dir, forgingHealth, missed, missedCount, missedSinceLastBlock } from "../lib/delegates.svelte";
   import { route, setQuery } from "../lib/router.svelte";
@@ -197,13 +197,15 @@
   const off = onNewBlocks((blocks, txs) => {
     if (!address) return;
     const earned = blocks.some((b) => sameAddress(b.generator.address, address) && BigInt(b.forged.reward) + BigInt(b.forged.fee) > 0n);
-    if (earned || txs.some((t) => involves(t, address))) {
-      w.run(true);
-      if (page === 1 && tab !== "voters") list.run(true);
-      loadCounts(address, !!del).catch(() => {});
-    }
+    if (earned || txs.some((t) => involves(t, address))) refresh();
   });
+  function refresh() {
+    w.run(true);
+    if (page === 1 && tab !== "voters") list.run(true);
+    loadCounts(address, !!del).catch(() => {});
+  }
   onDestroy(off);
+  onDestroy(onGap(() => address && refresh()));
 
   // votes moved: the total follows the directory; the voters are read again (no request unless the voters tab is open, then one at most every 30 s)
   let seenVotes: string | undefined;

@@ -17,25 +17,24 @@
  * - Seats vs votes: a seat changes only when an election check (every 24 rounds, ~2 h 50 min)
  *   swaps one seated validator for one that out-ranks it by votes. So `rank` is the seat in the
  *   current round (from /round/validators, confirmed every round), `voteRank` the place by vote
- *   weight, and a swap the check recorded but has not applied is read from /finality/validator for
- *   every validator whose seat and vote rank disagree (again whenever the seats or that set change,
- *   or a check runs). Vote ranks are taken at each round's start: when the round before had any
+ *   weight, and a swap the check recorded but has not applied comes with that check (/finality/election,
+ *   or /finality/rounds once when the page was opened after it). Vote ranks are taken at each round's start: when the round before had any
  *   transaction (votes, transfers and registrations all move them) the snapshot is read again.
  *
  * Validators are keyed by address: blocks and missed slots name the producer's address, votes name
  * the validator's name. `Delegate.publicKey` holds the address too (see ice.ts).
  */
-import { indexer, relay } from "./api";
+import { indexer } from "./api";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
-import { cachedRound, chain, nextCheckRound, refreshElection, roundFirstSlot, roundOfSlot, slotOf, type RoundOrder } from "./chain";
+import { cachedRound, chain, lastCheckRoundOf, refreshElection, roundFirstSlot, roundOfSlot, slotOf, type RoundOrder, type SeatChange } from "./chain";
 import { healthFromStreak, slotStatus } from "./roundview";
-import { firstLoad, live, nowMs, onNewBlocks } from "./live.svelte";
+import { firstLoad, live, nowMs, onGap, onNewBlocks, onRoundConfirmed } from "./live.svelte";
 import { startUsernames, usernameOf } from "./usernames.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
 import { mapSnapshotValidator, mapSummary } from "./ice";
 import type { Delegate } from "./types";
-import { changesSince, lostTrack, noteBlocks } from "./votebook";
+import { changesSince, lostTrack, noteBlocks, votesMissing } from "./votebook";
 
 const DIRECTORY_TTL = 30 * 60_000;
 
@@ -45,6 +44,8 @@ export const dir = $state({
   complete: false,
   voters: {} as Record<string, number>,
   version: 0,
+  /** the latest election check whose outcome is known (its round) */
+  checked: 0,
 });
 
 const byPk = new Map<string, Delegate>();
@@ -108,7 +109,7 @@ function merge(rows: Delegate[], replace = false) {
       r.rank = old.rank;
       r.seated = old.seated;
     }
-    if (old?.pending) r.pending = old.pending;
+    if (prev?.pending) r.pending = prev.pending;
     map.set(r.publicKey, r);
   }
   dir.list = sortList([...map.values()]);
@@ -134,11 +135,6 @@ async function loadAll(priority: "interactive" | "background") {
     if (r.next_offset === undefined || r.next_offset === null) break;
     offset = Number(r.next_offset);
   }
-  // the snapshot's ranks are the latest round's; drop rows no longer in it (last blocks are kept)
-  merge(rows, true);
-  fillLastBlocks();
-  dir.loaded = true;
-  dir.complete = true;
   stale = live.blocks.some((b) => b.height > snapshotHeight && b.transactions > 0);
   const behind = snapshotBehind(rows);
   const first = live.round ? (cachedRound(live.round.number)?.firstHeight ?? 0) : 0;
@@ -146,7 +142,16 @@ async function loadAll(priority: "interactive" | "background") {
     base = new Map(rows.map((d) => [d.username.toLowerCase(), { votes: d.votes, voters: d.voters ?? 0 }]));
     baseFirst = first;
   }
+  // with totals on screen, the round's votes so far are worked out first: they never drop out for a moment
+  const at = baseFirst;
+  const changes = dir.complete && at ? await Promise.race([changesNow().catch(() => null), new Promise<null>((r) => setTimeout(r, 8000, null))]) : null;
+  // the snapshot's ranks are the latest round's; drop rows no longer in it (last blocks are kept)
+  merge(rows, true);
+  fillLastBlocks();
+  dir.loaded = true;
+  dir.complete = true;
   applySeats(true);
+  if (changes && at === baseFirst) applyChanges(changes);
   void followVotes();
   persist();
   if (behind) retryBehind();
@@ -176,13 +181,20 @@ function retryBehind() {
     return;
   }
   behindTries++;
-  setTimeout(() => {
-    if (reloading) return;
-    reloading = true;
-    loadAll("background")
-      .catch(() => (stale = true))
-      .finally(() => (reloading = false));
-  }, 10_000);
+  setTimeout(reloadNow, 10_000);
+}
+let reloading = false;
+/** Read the snapshot again; a failed read is tried again shortly. */
+function reloadNow() {
+  if (reloading) return;
+  stale = false;
+  reloading = true;
+  loadAll("background")
+    .catch(() => {
+      stale = true;
+      retryBehind();
+    })
+    .finally(() => (reloading = false));
 }
 
 /** Each validator's newest block among the live window. */
@@ -242,12 +254,14 @@ export function startDirectory() {
     if (!fresh) await reload(cached ? "background" : "interactive");
     else void followVotes();
   });
-  // away long enough to reload the window instead of following it: transactions may have been skipped
-  let hiddenAt = 0;
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) hiddenAt = Date.now();
-    else if (hiddenAt && Date.now() - hiddenAt > 60_000) setTimeout(() => (lostTrack(), void followVotes()), 3000);
+  // back after a long time away: transactions were skipped, so the seats, totals and votes are read again
+  onGap(() => {
+    lostTrack(live.tip?.height);
+    fillLastBlocks();
+    applySeats();
+    reloadNow();
   });
+  onRoundConfirmed(() => applySeats());
   setInterval(() => {
     if (!document.hidden) reload("background");
   }, DIRECTORY_TTL);
@@ -288,7 +302,16 @@ let base = new Map<string, { votes: string; voters: number }>();
 let baseFirst = 0;
 let following = false;
 let followAgain = false;
+let followFailed = 0;
+let followTimer: ReturnType<typeof setTimeout> | undefined;
+function changesNow() {
+  // a move below a millionth of all votes would not show
+  let all = 0n;
+  for (const b of base.values()) all += BigInt(b.votes);
+  return changesSince(baseFirst, live.blocks, all / 1_000_000n, (a) => byPk.get(a.toLowerCase())?.isResigned === false);
+}
 async function followVotes() {
+  clearTimeout(followTimer);
   if (following) {
     followAgain = true;
     return;
@@ -299,15 +322,15 @@ async function followVotes() {
       followAgain = false;
       if (!baseFirst) return;
       const first = baseFirst;
-      // a move below a millionth of all votes would not show
-      let all = 0n;
-      for (const b of base.values()) all += BigInt(b.votes);
-      const changes = await changesSince(first, live.blocks, all / 1_000_000n, (a) => byPk.get(a.toLowerCase())?.isResigned === false);
+      const changes = await changesNow();
       if (first === baseFirst) applyChanges(changes);
       else followAgain = true;
     } while (followAgain);
+    if (!votesMissing) followFailed = 0;
+    else throw new Error("a vote is not counted yet");
   } catch {
-    /* the next transaction or round brings it */
+    // a read failed: again shortly (the next transaction or round brings it too)
+    if (followFailed < 8) followTimer = setTimeout(followVotes, 4000 * ++followFailed);
   } finally {
     following = false;
   }
@@ -369,22 +392,24 @@ function rankByVotes(): boolean {
  * Runs once per confirmed round, and again (`force`) after each snapshot.
  */
 let seatsOfRound = 0;
-let reloading = false;
 function applySeats(force = false) {
   const r = live.round ? cachedRound(live.round.number) : undefined;
   if (!r?.confirmed || !dir.loaded || (!force && r.round === seatsOfRound)) return;
   const newRound = r.round !== seatsOfRound;
   seatsOfRound = r.round;
-  if (newRound) void refreshElection().then(() => dir.version++).catch(() => {});
+  // every round start: read the snapshot again (the vote ranks and the seating queue are the round's)
+  const reload = newRound && (stale || reloading || (r.firstHeight > 0 && (snapshotHeight < r.firstHeight || baseFirst < r.firstHeight)));
+  // the totals on screen already have this round's votes, or will in a moment: not the round's start again
+  const totals = force || (!reload && baseFirst !== r.firstHeight);
   const seat = new Map(r.seats.map((s) => [s.address.toLowerCase(), s]));
   let changed = false;
   for (const d of dir.list) {
     const s = seat.get(d.address.toLowerCase());
     const rank = s ? s.rank : 0;
-    if (d.rank !== rank || !!d.seated !== !!s || (s && d.votes !== s.votes)) {
+    if (d.rank !== rank || !!d.seated !== !!s || (s && totals && d.votes !== s.votes)) {
       d.rank = rank;
       d.seated = !!s;
-      if (s) d.votes = s.votes;
+      if (s && totals) d.votes = s.votes;
       changed = true;
     }
   }
@@ -393,50 +418,43 @@ function applySeats(force = false) {
     dir.list = sortList([...dir.list]);
     index();
   }
-  // every round start: read the snapshot again (the vote ranks and the seating queue are the round's)
-  if (newRound && !reloading && (stale || (r.firstHeight > 0 && (snapshotHeight < r.firstHeight || baseFirst < r.firstHeight)))) {
-    stale = false;
-    reloading = true;
-    loadAll("background")
-      .catch(() => (stale = true))
-      .finally(() => (reloading = false));
-    return; // loadAll applies the seats again, then checks the swaps
-  }
-  if (newRound) void followVotes(); // the seats brought the round's own totals
-  checkPending(r).catch(() => (pendingKey = ""));
+  markSwap();
+  if (!newRound) return;
+  void followElection(r);
+  if (reload) reloadNow(); // applies the seats again
+  else void followVotes(); // the seats brought the round's own totals
 }
 
 /**
- * Swaps an election check recorded and has not applied yet. A validator can only be named by one
- * if its seat and vote rank disagree (out-ranks a seated one while waiting, or is out-ranked while
- * seated), so only those are asked, one /finality/validator each; again when the seats, that set
- * or the latest check change.
+ * The latest election check: the swap it recorded (at most one), until the seats show it. In a check
+ * round it comes with the election rules, read every round anyway; a page opened later in between
+ * reads that round once from the indexer.
  */
-let pendingKey = "";
-async function checkPending(r: RoundOrder) {
-  const n = chain.activeDelegates;
-  const ask = dir.list.filter(
-    (d) => d.pending || (!d.isResigned && d.voteRank && (d.seated ? d.voteRank > n : d.voteRank <= n)),
-  );
-  const key = [r.seats.map((s) => s.address).join(), nextCheckRound(r.round), ask.map((d) => d.address).join()].join("|");
-  if (key === pendingKey) return;
-  pendingKey = key;
-  let changed = false;
-  await Promise.all(
-    ask.map(async (d) => {
-      const f = await relay("/finality/validator", { validator_identifier: { name: d.username } }, "background");
-      const pc = f.pending_change;
-      const next = pc && (pc.role === "entering" || pc.role === "leaving") ? { role: pc.role as "entering" | "leaving", height: Number(pc.election_height) } : undefined;
-      if (d.pending?.role !== next?.role || d.pending?.height !== next?.height) {
-        d.pending = next;
-        changed = true;
-      }
-    }),
-  );
-  if (changed) {
-    dir.list = [...dir.list];
+let recorded: SeatChange | null = null;
+async function followElection(r: RoundOrder, tries = 0) {
+  try {
+    const e = await refreshElection();
+    const check = lastCheckRoundOf(r.round);
+    if (check > 0 && dir.checked !== check) {
+      const row = e.checked && Number(e.round) === check ? e : (await indexer("/finality/rounds", { min_round: check, max_round: check, limit: 1 }, "background")).rounds?.[0];
+      // no new swap is recorded while one waits to be applied: that one stays
+      recorded = row?.change ?? (swapDue() ? recorded : null);
+      dir.checked = check;
+    }
+    markSwap();
     dir.version++;
     persist();
+  } catch {
+    if (tries < 8) setTimeout(() => seatsOfRound === r.round && void followElection(r, tries + 1), 5000);
+  }
+}
+const swapDue = () => !!recorded && !delegateByPk(recorded.entering)?.seated && !!delegateByPk(recorded.leaving)?.seated;
+function markSwap() {
+  if (!dir.checked) return; // not read yet: the cached copy's marks stay
+  const due = swapDue() ? recorded : null;
+  for (const d of dir.list) {
+    const role = due?.entering === d.address ? "entering" : due?.leaving === d.address ? "leaving" : undefined;
+    if (d.pending?.role !== role || (role && d.pending?.height !== Number(due!.election_height))) d.pending = role && { role, height: Number(due!.election_height) };
   }
 }
 

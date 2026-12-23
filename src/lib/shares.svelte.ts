@@ -13,7 +13,7 @@
  */
 import { indexer } from "./api";
 import { chain, roundFirstSlot } from "./chain";
-import { live, onNewBlocks } from "./live.svelte";
+import { live, onGap, onNewBlocks } from "./live.svelte";
 import { STORE } from "./site";
 import { load, save } from "./storage";
 import type { Block, Delegate, Transaction } from "./types";
@@ -142,11 +142,13 @@ export function followShares(reload: () => void): () => void {
   const off = onNewBlocks((_: Block[], txs: Transaction[]) => {
     if (txs.some((t) => t.typeName === "SHARE_DECLARE")) setTimeout(reload, 3000);
   });
+  const offGap = onGap(reload);
   const timer = setInterval(() => {
     if (!document.hidden) reload();
   }, REFRESH_MS);
   return () => {
     off();
+    offGap();
     clearInterval(timer);
   };
 }

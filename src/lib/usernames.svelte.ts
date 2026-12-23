@@ -5,7 +5,7 @@
  * An account holds one name at most, and a name moves in one way only: NAME_CLAIM.
  */
 import { indexer } from "./api";
-import { firstLoad, live, onNewBlocks } from "./live.svelte";
+import { firstLoad, live, onGap, onNewBlocks } from "./live.svelte";
 import { STORE } from "./site";
 import { load, save } from "./storage";
 import type { Transaction } from "./types";
@@ -125,6 +125,7 @@ export function startUsernames() {
   setInterval(() => {
     if (!document.hidden && Date.now() - checked > CATCH_UP_MS - 1000) void refresh();
   }, CATCH_UP_MS);
+  onGap(() => void refresh());
   onNewBlocks((_b, txs: Transaction[]) => {
     const fresh = txs.filter((t) => TYPES.includes(t.typeName)).map(fromTx);
     if (fresh.length) apply(fresh);

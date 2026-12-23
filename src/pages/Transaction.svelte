@@ -5,7 +5,7 @@
   import Copy from "../components/Copy.svelte";
   import { indexer, notFound, relay } from "../lib/api";
   import { attachTimes } from "../lib/blocktimes";
-  import { live, onNewBlocks } from "../lib/live.svelte";
+  import { live, onGap, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { delegateByName } from "../lib/delegates.svelte";
   import { ago, formatDate, formatInt } from "../lib/format";
@@ -42,6 +42,7 @@
     if (l.state.data?.pending && txs.some((t) => t.id === id.toLowerCase())) l.run(true);
   });
   onDestroy(off);
+  onDestroy(onGap(() => l.state.data?.pending && l.run(true)));
 
   const t = $derived(l.state.data?.tx);
   const pending = $derived(l.state.data?.pending);

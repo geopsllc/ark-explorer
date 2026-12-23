@@ -38,7 +38,7 @@ import {
   type RoundOrder,
   type Seat,
 } from "./chain";
-import { mapBlock, mapSummary, ROOT_ASSET } from "./ice";
+import { mapBlock, mapSummary, mapTx, ROOT_ASSET } from "./ice";
 import { addBlock, emptyRound, type RoundInfo } from "./roundview";
 import { load, save } from "./storage";
 import type { Block, Transaction } from "./types";
@@ -95,6 +95,28 @@ export function onNewBlocks(fn: Listener): () => void {
   return () => listeners.delete(fn);
 }
 
+/** Called when blocks went by unread (away for long, the window was read afresh): what follows them reads again. */
+const gapListeners = new Set<() => void>();
+export function onGap(fn: () => void): () => void {
+  gapListeners.add(fn);
+  return () => gapListeners.delete(fn);
+}
+/** Called when the relay confirmed the seats and order of the running round. */
+const roundListeners = new Set<() => void>();
+export function onRoundConfirmed(fn: () => void): () => void {
+  roundListeners.add(fn);
+  return () => roundListeners.delete(fn);
+}
+function tell(fns: Set<() => void>) {
+  for (const fn of fns) {
+    try {
+      fn();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+}
+
 export const nowMs = () => Date.now() + live.clockOffset;
 
 // ---------- clock correction ----------
@@ -102,8 +124,8 @@ export const nowMs = () => Date.now() + live.clockOffset;
 // that means the local clock is off: correct it so countdowns and "forging now" stay right.
 const delays: number[] = [];
 const EXPECTED_DELAY_MS = 2200;
-function noteArrival(ms: number) {
-  const d = Date.now() - ms;
+function noteArrival(ms: number, at: number) {
+  const d = at - ms;
   if (d < -120_000 || d > 120_000) return;
   delays.push(d);
   if (delays.length > 15) delays.shift();
@@ -185,10 +207,11 @@ async function confirmRound(round: number) {
     }
   }
   if (changed) live.blocks = [...live.blocks];
-  if (live.round?.number === round) {
+  if (roundOfSlot(slotOf(nowMs())) === round) {
     live.round = null;
     showRound(slotOf(nowMs()));
   }
+  tell(roundListeners);
 }
 
 // ---------- applying blocks ----------
@@ -228,8 +251,8 @@ function applyBlocks(blocks: Block[], txs: Transaction[], notify = true) {
     }
     if (added) live.round = { ...r };
   }
-  const opened = newer.find((b) => !cachedRound(b.round)?.confirmed);
-  if (opened && notify) confirmRound(opened.round);
+  // the newest one only: the relay holds no earlier round
+  if (notify && !cachedRound(tip.round)?.confirmed) void confirmRound(tip.round);
   if (!notify) return;
   for (const fn of listeners) {
     try {
@@ -275,12 +298,47 @@ async function blocksBetween(from: number, to: number | undefined, priority: "in
   return ((r.blocks ?? []) as any[]).map((b) => mapSummary(b, tip)).sort((a, b) => a.height - b.height);
 }
 
+/** More busy blocks than this are read with one search instead of one request each. */
+const FEW_BLOCKS = 3;
+const MAX_TX_PAGES = 5;
+/**
+ * The transactions of several blocks at once. Transactions pay a fee and block
+ * credits do not, so the search asks for fee operations: without it most of the answer is block rewards.
+ */
+async function transactionsOf(blocks: Block[], priority: "interactive" | "live" | "background") {
+  const byHeight = new Map(blocks.map((b) => [b.height, { block: b, txs: [] as Transaction[] }]));
+  let complete = false;
+  for (let page = 0, offset = 0; page < MAX_TX_PAGES; page++) {
+    const r = await indexer("/search/transactions", { type: "FEE", min_block: blocks[0].height, max_block: blocks[blocks.length - 1].height, offset, limit: 100 }, priority);
+    for (const e of (r.transactions ?? []) as any[]) {
+      const at = byHeight.get(Number(e.block_identifier?.index));
+      if (at) at.txs.push(mapTx(e.transaction, at.block.id, at.block.height, at.block.timestamp));
+    }
+    complete = r.next_offset === undefined || r.next_offset === null;
+    if (complete) break;
+    offset = Number(r.next_offset);
+  }
+  const read = new Map<number, { block: Block; txs: Transaction[] }>();
+  for (const [h, { block, txs }] of byHeight) {
+    if (txs.length !== block.transactions) continue; // one without a fee (a resignation), or past the last page
+    const amount = txs.reduce((s, t) => s + BigInt(t.amount), 0n).toString();
+    const burned = ((BigInt(block.forged.fee) * 9n) / 10n).toString();
+    read.set(h, { block: { ...block, forged: { ...block.forged, amount, burned } }, txs });
+  }
+  return { read, complete };
+}
+
 /** Full block (fees, burned fees, transactions) for the blocks that have transactions. */
 async function withTransactions(blocks: Block[], priority: "interactive" | "live" | "background"): Promise<{ blocks: Block[]; txs: Transaction[] }> {
+  const busy = blocks.filter((b) => b.transactions);
+  const found = busy.length > FEW_BLOCKS ? await transactionsOf(busy, priority).catch(() => (busy.length > 20 ? { read: new Map(), complete: false } : null)) : null;
   // read in parallel (the api queue keeps 3 in flight), kept in block order
   const read = await Promise.all(
     blocks.map(async (b) => {
       if (!b.transactions) return { block: b, txs: [] as Transaction[] };
+      const hit = found?.read.get(b.height);
+      if (hit) return hit;
+      if (found && !found.complete) return { block: b, txs: [] as Transaction[] }; // too many to read: what follows them starts over
       try {
         const r = await indexer("/block", { block_identifier: { index: b.height } }, priority);
         return mapBlock(r.block);
@@ -305,8 +363,6 @@ const enqueue = (fn: () => Promise<void>) =>
 async function onApplied(d: any) {
   const h = Number(d.block_identifier?.index);
   const tip = live.tip?.height ?? 0;
-  // a rebuilt index numbers its events anew, so a reconnect can replay old ones: not arrivals
-  if (h >= tip) noteArrival(Number(d.timestamp));
   if (!tip || h <= tip) return;
   if (h > tip + 1) {
     // a hole (missed events): read it, then this block
@@ -380,7 +436,7 @@ async function supply() {
   live.supplyHeight = Number(r.block_identifier?.index ?? 0);
 }
 
-async function resync() {
+async function resync(first = false) {
   const seats = Promise.all([currentRound("interactive"), config().catch(() => {})]).then(([o]) => {
     live.roster = { round: o.round, firstHeight: o.firstHeight, seats: o.seats };
   });
@@ -391,6 +447,7 @@ async function resync() {
   live.blocks = [];
   live.round = null;
   applyBlocks(blocks, [], false);
+  if (!first) tell(gapListeners);
   // the supply as of a block in the window, then each newer block's reward and burned fees
   supply()
     .then(() => {
@@ -410,6 +467,9 @@ function resume() {
   if (slotOf(nowMs() - 3000) <= live.tip.slot) return; // nothing newer can exist yet
   live.catchingUp = true;
   const behind = (nowMs() - live.tip.timestamp.unix * 1000) / (chain.blocktime * 1000);
+  // a round started meanwhile: its seats are read alongside the blocks (a long gap reads both anyway)
+  const round = roundOfSlot(slotOf(nowMs() - 3000));
+  if (behind <= KEEP_BLOCKS && !cachedRound(round)?.confirmed) void confirmRound(round);
   void enqueue(async () => {
     try {
       if (behind > KEEP_BLOCKS) await resync();
@@ -472,6 +532,8 @@ async function probe(up: boolean) {
         live.error = "";
       }
     });
+    // far behind (a catch-up failed): the rest in one read, not block by block
+    if (slotOf(nowMs()) - full.block.slot > 3) resume();
   } finally {
     probing = false;
   }
@@ -503,6 +565,7 @@ if (import.meta.env.DEV)
     closeStream();
   };
 let lastEventAt = 0;
+let openedAt = 0;
 let hiddenSince = 0;
 
 function openStream() {
@@ -511,6 +574,7 @@ function openStream() {
   es = new EventSource(`${INDEXER_API}/events`);
   es.addEventListener("open", () => {
     streamOpen = true;
+    openedAt = Date.now();
     streamFailures = 0;
     live.status = "live";
     live.error = "";
@@ -523,8 +587,11 @@ function openStream() {
   const stream = es;
   es.addEventListener("block.applied", (ev) => {
     if (devMuted.has(stream)) return; // dev: a stream made silent on purpose (watchdog test)
-    lastEventAt = Date.now();
+    const at = Date.now();
     const d = JSON.parse((ev as MessageEvent).data);
+    // a reconnect replays missed events in a burst: only one that came by itself times an arrival
+    if (at - lastEventAt > 3000 && at - openedAt > 3000 && Number(d.block_identifier?.index) > (live.tip?.height ?? 0)) noteArrival(Number(d.timestamp), at);
+    lastEventAt = at;
     void enqueue(() => onApplied(d));
   });
   es.addEventListener("block.reverted", (ev) => {
@@ -599,7 +666,7 @@ export async function startLive() {
 
   for (let attempt = 0; ; attempt++) {
     try {
-      await resync();
+      await resync(true);
       live.status = "live";
       firstLoadDone();
       break;

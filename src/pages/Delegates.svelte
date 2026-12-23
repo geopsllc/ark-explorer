@@ -1,7 +1,7 @@
 <script lang="ts">
   import Sym from "../components/Sym.svelte";
   import { SYMBOL } from "../lib/site";
-  import { chain, lastCheckRoundOf, nextCheckRound, roundFirstSlot, slotMs } from "../lib/chain";
+  import { chain, lastCheckRoundOf, nextCheckRound, roundFirstSlot, slotMs, SWAP_APPLY_ROUNDS } from "../lib/chain";
   import { currentSlot, live, slotStartMs as turnStartMs } from "../lib/live.svelte";
   import { dir, forgingHealth, missed, missedCount } from "../lib/delegates.svelte";
   import { ago, agoShort, arkCompact, countdown, formatInt } from "../lib/format";
@@ -103,15 +103,14 @@
     const r = live.round?.number ?? 0;
     if (!r) return 0;
     const c = nextCheckRound(r);
-    return c === r && (live.round?.count ?? 0) > 0 ? c + chain.electionCheckRounds : c;
+    return c === r && (live.round?.count ?? 0) > 0 && dir.checked >= r ? c + chain.electionCheckRounds : c;
   });
   /**
    * The seating queue: waiting validators that out-rank a seated one, best first, each paired with
    * the seated one it would replace (the k-th best waiting against the k-th worst seated). One seat
-   * changes per election check, so the k-th in line is due at the k-th check from now (a swap a check
-   * already recorded comes first, at a round start shortly after: two rounds on the testnet so far).
+   * changes per election check, so the k-th in line is picked by the k-th check from now and takes its
+   * seat two rounds after it (a swap a check already recorded comes first).
    */
-  const SWAP_APPLY_ROUNDS = 2;
   const queue = $derived.by(() => {
     const r = live.round?.number ?? 0;
     if (!r || !checkRound) return new Map<string, { first: boolean; ms: number; round: number; recorded: boolean }>();
@@ -122,24 +121,19 @@
     let k = 0;
     for (const d of standby.filter((d) => d.pending?.role === "entering")) {
       const lastCheck = lastCheckRoundOf(r);
-      const apply = Math.max(r + 1, lastCheck + SWAP_APPLY_ROUNDS);
+      const apply = Math.max(live.round?.confirmed ? r + 1 : r, lastCheck + SWAP_APPLY_ROUNDS);
       out.set(d.address, { first: k === 0, ms: at(apply), round: apply, recorded: true });
       k++;
     }
     waiting.forEach((d, i) => {
       if (i < seated.length && d.voteRank! < seated[i]) {
-        const round = checkRound + i * chain.electionCheckRounds;
+        const round = checkRound + i * chain.electionCheckRounds + SWAP_APPLY_ROUNDS;
         out.set(d.address, { first: k === 0, ms: at(round), round, recorded: false });
         k++;
       }
     });
     return out;
   });
-  const swapTitle = (d: Delegate) =>
-    d.pending
-      ? `${d.pending.role === "entering" ? "Takes a seat" : "Gives up its seat"}: the election check at block #${formatInt(d.pending.height)} recorded this swap; it applies at a round start`
-      : "";
-
   /** share of the votes on the seated validators */
   const pct = (d: Delegate) => (totalActiveVotes > 0n ? `${(Number((BigInt(d.votes) * 1_000_000n) / totalActiveVotes) / 10_000).toFixed(2)}%` : "");
 </script>
@@ -267,8 +261,8 @@
                       class:green={q.first}
                       class:accent={!q.first}
                       title={q.recorded
-                        ? `${swapTitle(d)} (expected at round ${formatInt(q.round)})`
-                        : `Ranks ${d.voteRank} by votes: in line for a seat, expected at the election check of round ${formatInt(q.round)} (one seat changes per check)`}
+                        ? `Takes a seat at round ${formatInt(q.round)}: recorded by the election check at block #${formatInt(d.pending?.height ?? 0)}`
+                        : `Seat expected at round ${formatInt(q.round)}, if the check of round ${formatInt(q.round - SWAP_APPLY_ROUNDS)} still ranks it in`}
                       >{countdown(q.ms - live.now)}</span
                     >
                   {:else if !st}

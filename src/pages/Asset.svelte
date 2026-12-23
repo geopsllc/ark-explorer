@@ -12,7 +12,7 @@
   import { attachTimes } from "../lib/blocktimes";
   import { formatInt } from "../lib/format";
   import { mapTx } from "../lib/ice";
-  import { onNewBlocks } from "../lib/live.svelte";
+  import { onGap, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { route, setQuery } from "../lib/router.svelte";
   import type { LockRow, Transaction } from "../lib/types";
@@ -87,10 +87,14 @@
     const x = a;
     // every block moves ROOT: its page refreshes on demand only
     if (!x || isRootAsset(x.id) || !txs.some((t) => t.ops.some((o) => o.assetId === x.id))) return;
+    refresh();
+  });
+  function refresh() {
     loadAssets(true).catch(() => {});
     if (page === 1) list.run(true);
-  });
+  }
   onDestroy(off);
+  onDestroy(onGap(() => a && !isRootAsset(a.id) && refresh()));
 
   const pages = $derived(Math.max(1, Math.ceil((totals[tab] ?? 0) / SIZE)));
   const share = (balance: string) => {

@@ -6,7 +6,7 @@
   import Copy from "../components/Copy.svelte";
   import { isRootAsset, unitsText } from "../lib/assets.svelte";
   import { countdown, formatDate, formatInt } from "../lib/format";
-  import { live, onNewBlocks } from "../lib/live.svelte";
+  import { live, onGap, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { claimableNow, getLock, lockKindText, unlockMs } from "../lib/locks";
 
@@ -25,6 +25,7 @@
     if (x?.state === "open" && txs.some((t) => /^(TIME_LOCK_CLAIM|HTLC_CLAIM|HTLC_REFUND)$/.test(t.typeName) && JSON.stringify(t.body ?? {}).includes(x.id))) l.run(true);
   });
   onDestroy(off);
+  onDestroy(onGap(() => l.state.data?.state === "open" && l.run(true)));
 
   const x = $derived(l.state.data);
   const ms = $derived(x ? unlockMs(x) : 0);

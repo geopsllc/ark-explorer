@@ -4,7 +4,7 @@
   import TxTable from "../components/TxTable.svelte";
   import { indexer } from "../lib/api";
   import { attachTimes } from "../lib/blocktimes";
-  import { live, onNewBlocks } from "../lib/live.svelte";
+  import { live, onGap, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { route, setQuery } from "../lib/router.svelte";
   import { formatInt } from "../lib/format";
@@ -169,6 +169,12 @@
     rows = [...add, ...rows].slice(0, SIZE);
   });
   onDestroy(off);
+  onDestroy(
+    onGap(() => {
+      localRows.clear();
+      l.run(true);
+    }),
+  );
 
   const pages = $derived(Math.max(1, Math.ceil(total / SIZE)));
 </script>
