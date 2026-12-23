@@ -303,9 +303,10 @@ const enqueue = (fn: () => Promise<void>) =>
     .catch((e) => console.warn(e)));
 
 async function onApplied(d: any) {
-  noteArrival(Number(d.timestamp));
   const h = Number(d.block_identifier?.index);
   const tip = live.tip?.height ?? 0;
+  // a rebuilt index numbers its events anew, so a reconnect can replay old ones: not arrivals
+  if (h >= tip) noteArrival(Number(d.timestamp));
   if (!tip || h <= tip) return;
   if (h > tip + 1) {
     // a hole (missed events): read it, then this block
@@ -332,7 +333,8 @@ async function onApplied(d: any) {
 
 function onReverted(d: any) {
   const h = Number(d.block_identifier?.index);
-  if (!live.tip || h > live.tip.height) return;
+  // only a block we hold: a replayed revert (see onApplied) names one that was replaced long ago
+  if (!live.blocks.some((b) => b.height === h && b.id === d.block_identifier?.hash)) return;
   // a reorganisation (rare): drop the block and everything above it; the replacing blocks follow
   live.blocks = live.blocks.filter((b) => b.height < h);
   live.txs = live.txs.filter((t) => (t.height ?? 0) < h);
@@ -528,7 +530,10 @@ function openStream() {
   es.addEventListener("block.reverted", (ev) => {
     lastEventAt = Date.now();
     const d = JSON.parse((ev as MessageEvent).data);
-    void enqueue(async () => onReverted(d));
+    void enqueue(async () => {
+      onReverted(d);
+      if (!live.tip) await resync(); // everything on screen was replaced
+    });
   });
   es.addEventListener("reset", () => {
     // the id we resumed from is gone (or the index was rebuilt): read what was missed
