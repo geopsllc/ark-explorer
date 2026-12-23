@@ -7,40 +7,53 @@
  *   slot(h) = h − 1 + (empty slots before block h),  time(h) = epoch + slot(h) × blockTime.
  *
  * The empty slots are the indexer's missed slots, each listed with the height of the block that
- * followed the gap. The whole list is kept here as an append-only index (localStorage): read once
- * (the testnet has had few), then only what is new (min_block). Every block in the live window
- * checks the formula; if one disagrees (the rules changed, the index is incomplete) the index is
- * dropped and times come from the blocks themselves (one /block each, cached).
+ * followed the gap, newest first. One search up to a height gives both how many there were in all and
+ * the latest 100 of them, so it dates every block from that height down to the oldest gap it lists:
+ * a "stretch". Usually one search dates a whole page, however deep; heights it does not reach are
+ * read from their blocks (/block, cached) when they are few. Stretches are kept (localStorage), joined
+ * where they meet, and the newest one grows with the live blocks. Every block in the live window checks
+ * the formula; if one disagrees, the stretches are read again once, then given up for /block.
  */
 import { indexer } from "./api";
 import { chain } from "./chain";
 import { live, onNewBlocks } from "./live.svelte";
 import { timestamp } from "./ice";
-import { load, save } from "./storage";
+import { load, remove, save } from "./storage";
 import { GENESIS_HASH, STORE } from "./site";
 import type { Transaction } from "./types";
 
-interface MissIndex {
-  genesis: string;
-  /** heights up to this one are covered */
+/** Blocks lo..hi whose empty slots are known. */
+interface Stretch {
+  lo: number;
   hi: number;
-  /** for each missed slot, the height of the block after the gap (ascending) */
+  /** empty slots before block hi, since genesis */
+  total: number;
+  /** for each empty slot after block lo (some at lo may be listed too), the height that followed it, ascending */
   next: number[];
 }
 
 const key = `${STORE}:missindex`;
-/** Beyond this many missed slots the index is not worth its requests: read block times instead. */
-const MAX_MISSES = 5000;
-let index: MissIndex | null = (() => {
-  const s = load<MissIndex>(key);
-  return s && s.genesis === GENESIS_HASH && Array.isArray(s.next) ? s : null;
-})();
-let broken = false;
-let updating: Promise<void> | null = null;
+/** Kept between visits; the least recently added goes first. */
+const MAX_STRETCHES = 20;
+/** Searches for one page of rows; the heights still open are read from their blocks. */
+const MAX_SEARCHES = 3;
+/** So few heights are quicker read from their blocks (light reads, side by side). */
+const FEW = 3;
+/** Rows this close to the tip: search from the tip, so the stretch grows with the live blocks. */
+const NEAR_TIP = 2000;
 
-/** Missed slots whose gap ended at or before height h. */
-function missesUpTo(h: number): number {
-  const a = index!.next;
+let stretches: Stretch[] = (() => {
+  const s = load<{ genesis: string; stretches?: Stretch[]; hi?: number; next?: number[] }>(key);
+  if (!s || s.genesis !== GENESIS_HASH) return [];
+  // before 2026-12-23: one list from genesis on
+  if (Array.isArray(s.next) && s.hi) return [{ lo: 1, hi: s.hi, total: s.next.length, next: s.next }];
+  return Array.isArray(s.stretches) ? s.stretches : [];
+})();
+let failures = 0;
+const persist = () => save(key, { genesis: GENESIS_HASH, stretches });
+
+/** How many of the ascending heights are at or below h. */
+function countUpTo(a: number[], h: number): number {
   let lo = 0,
     hi = a.length;
   while (lo < hi) {
@@ -51,58 +64,69 @@ function missesUpTo(h: number): number {
   return lo;
 }
 
-const timeOf = (h: number) => chain.epochMs + (h - 1 + missesUpTo(h)) * chain.blocktime * 1000;
+const stretchOf = (h: number) => stretches.find((s) => h >= s.lo && h <= s.hi);
+/** Empty slots before block h, which lies in s. */
+const missesIn = (s: Stretch, h: number) => s.total - (s.next.length - countUpTo(s.next, h));
+const timeIn = (s: Stretch, h: number) => chain.epochMs + (h - 1 + missesIn(s, h)) * chain.blocktime * 1000;
 
-/** Bring the index up to `upTo` (all missed slots reported by blocks after index.hi). */
-async function update(upTo: number, signal?: AbortSignal): Promise<void> {
-  if (index && index.hi >= upTo) return;
-  updating ??= (async () => {
-    const from = index?.hi ?? 0;
-    const found: number[] = [];
-    let stamp = 0;
-    for (let offset = 0; ; ) {
-      const body: Record<string, unknown> = { min_block: from + 1, offset, limit: 100 };
-      if (stamp) body.max_block = stamp;
-      const r = await indexer("/search/missed-slots", body, "interactive", signal);
-      stamp ||= Number(r.block_identifier?.index ?? upTo);
-      if (Number(r.total_count ?? 0) + (index?.next.length ?? 0) > MAX_MISSES) {
-        broken = true;
-        return;
-      }
-      for (const m of (r.missed_slots ?? []) as any[]) found.push(Number(m.next_block_identifier?.index));
-      if (r.next_offset === undefined || r.next_offset === null) break;
-      offset = Number(r.next_offset);
-    }
-    index = { genesis: GENESIS_HASH, hi: stamp, next: [...(index?.next ?? []), ...found.sort((a, b) => a - b)] };
-    save(key, index);
-  })().finally(() => (updating = null));
-  return updating;
+/** `b` continues `a` upwards (they overlap): one stretch, or null when they disagree. */
+function join(a: Stretch, b: Stretch): Stretch | null {
+  const above = b.next.slice(countUpTo(b.next, a.hi));
+  return a.total + above.length === b.total ? { lo: a.lo, hi: b.hi, total: b.total, next: [...a.next, ...above] } : null;
 }
 
-/** Live blocks move the index on by themselves: a gap between two consecutive blocks is missed slots. */
+function add(s: Stretch) {
+  if (stretches.some((o) => o.lo <= s.lo && o.hi > s.hi)) return; // known already (it grew meanwhile)
+  const rest: Stretch[] = [];
+  for (const o of stretches) {
+    if (o.lo >= s.lo && o.hi <= s.hi) continue; // inside the new one
+    const meet = o.lo <= s.hi && s.lo <= o.hi;
+    if (!meet) {
+      rest.push(o);
+      continue;
+    }
+    // where they disagree the newer reading stays
+    s = (o.lo <= s.lo ? join(o, s) : join(s, o)) ?? s;
+  }
+  stretches = [...rest, s].slice(-MAX_STRETCHES);
+  persist();
+}
+
+/** Read the stretch that ends at height `to` (or at the tip). */
+async function readStretch(to: number | undefined, signal?: AbortSignal) {
+  const r = await indexer("/search/missed-slots", { ...(to ? { max_block: to } : {}), limit: 100 }, "interactive", signal);
+  const next = ((r.missed_slots ?? []) as any[]).map((m) => Number(m.next_block_identifier?.index)).sort((a, b) => a - b);
+  const total = Number(r.total_count ?? 0);
+  const hi = to ?? Number(r.block_identifier?.index ?? 0);
+  if (hi && next.every((h) => h > 0)) add({ lo: next.length < total ? (next[0] ?? hi) : 1, hi, total, next });
+}
+
+/** Live blocks move the newest stretch on: a gap between two consecutive blocks is empty slots. */
 onNewBlocks((blocks) => {
-  if (!index || broken) return;
   let changed = false;
   for (const b of blocks) {
-    if (b.height !== index.hi + 1) continue;
-    const prevSlot = index.hi - 1 + missesUpTo(index.hi);
-    for (let k = b.slot - prevSlot - 1; k > 0; k--) index.next.push(b.height);
-    index.hi = b.height;
+    const s = stretches.find((x) => x.hi === b.height - 1);
+    if (!s) continue;
+    for (let k = b.slot - (s.hi - 1 + s.total) - 1; k > 0; k--) {
+      s.next.push(b.height);
+      s.total++;
+    }
+    s.hi = b.height;
     changed = true;
   }
-  if (changed) save(key, index);
+  if (changed) persist();
 });
 
-/** The formula must agree with every block we hold: otherwise stop using it. */
-function verified(): boolean {
-  if (!index || broken) return false;
+/** The formula must agree with every live block it covers: otherwise drop what is known. */
+function verify(): boolean {
   for (const b of live.blocks) {
-    if (b.height > index.hi) continue;
-    if (timeOf(b.height) !== b.timestamp.unix * 1000) {
-      console.warn(`Block ${b.height}: time from slots ${timeOf(b.height)} ≠ ${b.timestamp.unix * 1000}; reading block times instead`);
-      broken = true;
-      return false;
-    }
+    const s = stretchOf(b.height);
+    if (!s || timeIn(s, b.height) === b.timestamp.unix * 1000) continue;
+    console.warn(`Block ${b.height}: time from slots ${timeIn(s, b.height)} ≠ ${b.timestamp.unix * 1000}`);
+    failures++;
+    stretches = [];
+    remove(key);
+    return false;
   }
   return true;
 }
@@ -110,10 +134,8 @@ function verified(): boolean {
 // ---------- fallback: read the blocks (cached; times never change) ----------
 const times = new Map<number, number>();
 async function readTimes(heights: number[], signal?: AbortSignal) {
-  for (const b of live.blocks) times.set(b.height, b.timestamp.unix * 1000);
-  const want = [...new Set(heights)].filter((h) => h > 0 && !times.has(h));
   await Promise.all(
-    want.map(async (h) => {
+    heights.map(async (h) => {
       try {
         const r = await indexer("/block", { block_identifier: { index: h } }, "interactive", signal);
         if (r.block?.timestamp) times.set(h, Number(r.block.timestamp));
@@ -126,17 +148,28 @@ async function readTimes(heights: number[], signal?: AbortSignal) {
 
 /** Fill `timestamp` of transactions from their blocks' heights. */
 export async function attachTimes(txs: Transaction[], signal?: AbortSignal): Promise<Transaction[]> {
-  const heights = txs.map((t) => t.height ?? 0).filter((h) => h > 0);
-  if (!heights.length) return txs;
-  const top = Math.max(...heights, live.tip?.height ?? 0);
-  if (!broken) await update(top, signal).catch((e) => {
-    if (e?.name === "AbortError") throw e;
-  });
-  const exact = verified() && index!.hi >= Math.max(...heights);
-  if (!exact) await readTimes(heights, signal);
+  for (const b of live.blocks) times.set(b.height, b.timestamp.unix * 1000);
+  const heights = [...new Set(txs.filter((t) => t.height && !t.timestamp).map((t) => t.height!))];
+  const open = () => heights.filter((h) => !times.has(h) && !stretchOf(h));
+  verify();
+  for (let n = 0; n < MAX_SEARCHES && failures < 2; n++) {
+    const left = open();
+    if (left.length <= FEW) break;
+    const top = Math.max(...left);
+    try {
+      await readStretch(top > (live.tip?.height ?? Infinity) - NEAR_TIP ? undefined : top, signal);
+    } catch (e: any) {
+      if (e?.name === "AbortError") throw e;
+      break;
+    }
+    // rows far apart: one search dates only a few of them
+    if (verify() && left.length - open().length <= FEW) break;
+  }
+  await readTimes(open(), signal);
   for (const t of txs) {
     if (!t.height || t.timestamp) continue;
-    const ms = exact ? timeOf(t.height) : times.get(t.height);
+    const s = stretchOf(t.height);
+    const ms = times.get(t.height) ?? (s && timeIn(s, t.height));
     if (ms) t.timestamp = timestamp(ms);
   }
   return txs;
