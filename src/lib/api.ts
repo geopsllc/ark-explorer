@@ -8,9 +8,10 @@
  *
  * Limits (heartwood-core docs/spec/api.md section 8, indexer.md section 4): the edge limits each
  * client over a 60 s window (HTTP 429 with `retry_after_seconds`), and the indexer serves at most 3
- * requests in flight per client (one more is answered 503 `unavailable`, retriable). Searches
- * without a key field and the validator measurements are "heavy" reads with two permits for the
- * whole server, so they can also answer 503 while others run them.
+ * requests in flight per client (one more is answered 503 `unavailable`, retriable), the relay 8.
+ * Both serve a client one "heavy" read at a time (names, holders, measurements, searches without a
+ * key field; asset lists, voters), and the indexer has two permits for the whole server, so it can
+ * also answer 503 while others run them.
  *
  * So requests are queued per service (at most MAX_IN_FLIGHT at once, the user's first), counted in
  * a sliding 60 s window, and each priority stops at its own share of the budget. After a 429 the
@@ -61,32 +62,44 @@ const MAX_SILENT_WAIT_MS = 3000;
 const WINDOW_MS = 60_000;
 
 /** One service behind the edge: its own queue of requests in flight. */
-interface Service {
-  base: string;
+interface Queue {
   inFlight: number;
   waiting: { rank: number; go: () => void }[];
 }
-const relaySvc: Service = { base: PRIMARY_API, inFlight: 0, waiting: [] };
-const indexerSvc: Service = { base: INDEXER_API, inFlight: 0, waiting: [] };
-/**
- * Heavy reads hold the client's ONE heavy-read permit on the indexer (a second one at the same time
- * is answered 503), so they wait for each other here instead.
- */
-const heavyLane: Service = { base: INDEXER_API, inFlight: 0, waiting: [] };
+interface Service extends Queue {
+  base: string;
+  /**
+   * Heavy reads hold the client's ONE heavy-read permit on their service (a second one at the same
+   * time is answered 503), so they wait for each other here instead.
+   */
+  heavy: Queue;
+  isHeavy: (path: string, body: Record<string, unknown>) => boolean;
+}
+const queue = (): Queue => ({ inFlight: 0, waiting: [] });
+const relaySvc: Service = { base: PRIMARY_API, ...queue(), heavy: queue(), isHeavy: (path) => RELAY_HEAVY.has(path) };
+const indexerSvc: Service = { base: INDEXER_API, ...queue(), heavy: queue(), isHeavy: indexerHeavy };
 const HEAVY_GAP_MS = 250;
-const HEAVY_ALWAYS = new Set(["/validator/snapshot", "/validator/sharing", "/validator/funding", "/validator/reliability"]);
+/** api.md section 1 "Limits" */
+const RELAY_HEAVY = new Set(["/account/all-balances", "/asset", "/asset/list", "/account/locks", "/validator/voters", "/finality/evidence", "/finality/proof"]);
+/** indexer.md "Heavy reads": these always, */
+const HEAVY_ALWAYS = new Set(["/name/list", "/validator/snapshot", "/validator/sharing", "/validator/funding", "/validator/reliability", "/asset/holders"]);
+/** these from this offset on, */
+const DEEP = 1000;
+const HEAVY_DEEP = new Set(["/asset/transactions", "/lock/list", "/swap/list", "/finality/rounds", "/validator/penalties", "/validator/rounds", "/account/received"]);
+/** and searches without one of their key fields, deep, or with `or`. */
 const KEY_FIELDS: Record<string, string[]> = {
   "/search/transactions": ["transaction_identifier", "account_identifier", "address", "sender", "recipient", "memo"],
   "/search/blocks": ["validator_identifier"],
   "/search/missed-slots": ["validator_identifier"],
   "/search/votes": ["voter", "validator_identifier"],
 };
-/** indexer.md "Heavy reads": the measurements, and searches without a key field, deep or with `or`. */
-export function isHeavy(path: string, body: Record<string, unknown>): boolean {
+function indexerHeavy(path: string, body: Record<string, unknown>): boolean {
   if (HEAVY_ALWAYS.has(path)) return true;
+  const deep = Number(body.offset ?? 0) >= DEEP;
+  if (HEAVY_DEEP.has(path)) return deep;
   const keys = KEY_FIELDS[path];
   if (!keys) return false;
-  return !keys.some((k) => body[k] !== undefined) || Number(body.offset ?? 0) >= 1000 || body.operator === "or";
+  return !keys.some((k) => body[k] !== undefined) || deep || body.operator === "or";
 }
 
 /** The edge counts requests per client, whichever service they go to. */
@@ -116,7 +129,7 @@ async function acquireBudget(priority: Priority) {
 }
 
 /** A place among the service's MAX_IN_FLIGHT requests; higher priorities are served first. */
-function acquireSlot(s: Service, priority: Priority, max = MAX_IN_FLIGHT): Promise<void> {
+function acquireSlot(s: Queue, priority: Priority, max = MAX_IN_FLIGHT): Promise<void> {
   if (s.inFlight < max) {
     s.inFlight++;
     return Promise.resolve();
@@ -129,19 +142,19 @@ function acquireSlot(s: Service, priority: Priority, max = MAX_IN_FLIGHT): Promi
     else s.waiting.splice(i, 0, entry);
   });
 }
-function releaseSlot(s: Service) {
+function releaseSlot(s: Queue) {
   s.inFlight--;
   s.waiting.shift()?.go();
 }
 
 async function once(s: Service, path: string, body: object, priority: Priority, signal?: AbortSignal): Promise<any> {
-  const heavy = s === indexerSvc && isHeavy(path, body as Record<string, unknown>);
-  if (heavy) await acquireSlot(heavyLane, priority, 1);
+  const heavy = s.isHeavy(path, body as Record<string, unknown>);
+  if (heavy) await acquireSlot(s.heavy, priority, 1);
   try {
     return await onceInSlot(s, path, body, priority, signal);
   } finally {
-    // the indexer frees the permit a moment after its answer: the next heavy read waits a little
-    if (heavy) setTimeout(() => releaseSlot(heavyLane), HEAVY_GAP_MS);
+    // the permit is freed a moment after the answer: the next heavy read waits a little
+    if (heavy) setTimeout(() => releaseSlot(s.heavy), HEAVY_GAP_MS);
   }
 }
 

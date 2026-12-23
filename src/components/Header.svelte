@@ -5,7 +5,8 @@
   import { formatInt } from "../lib/format";
   import { search } from "../lib/search";
   import { chain } from "../lib/chain";
-  import { dir } from "../lib/delegates.svelte";
+  import { delegateByAddress, dir } from "../lib/delegates.svelte";
+  import { usernameOf, usernames } from "../lib/usernames.svelte";
   import { known, knownLabel } from "../lib/known.svelte";
   import type { Delegate } from "../lib/types";
   import { assetList, assetReg, loadAssets } from "../lib/assets.svelte";
@@ -27,7 +28,7 @@
   const MAX_SUGGESTIONS = 8;
   let open = $state(false);
   let sel = $state(-1);
-  /** One suggestion: a validator, or one of the protocol's contracts. */
+  /** One suggestion: a validator, a registered name, a known wallet or an asset. */
   interface Suggestion {
     name: string;
     address: string;
@@ -50,7 +51,10 @@
         cls: status(d),
         order: (d.isResigned ? 1e9 : 0) + (d.rank || 1000 + (d.voteRank ?? 1e7)),
       })),
-      ...known.list.map((k) => ({ name: k.name, address: k.address, meta: knownLabel(k), cls: "known", order: 5e8 })),
+      ...usernames()
+        .filter((u) => !delegateByAddress(u.address))
+        .map((u) => ({ name: u.name, address: u.address, meta: "name", cls: "known", order: 4e8 })),
+      ...known.list.filter((k) => usernameOf(k.address) !== k.name).map((k) => ({ name: k.name, address: k.address, meta: knownLabel(k), cls: "known", order: 5e8 })),
       ...(assetReg.loaded ? assetList() : []).map((x) => ({ name: x.symbol, address: x.id, href: `#/asset/${x.id}`, meta: x.name && x.name !== x.symbol ? `asset · ${x.name}` : "asset", cls: "asset", order: 6e8 })),
     ];
     const exact: Suggestion[] = [];
@@ -163,7 +167,7 @@
       {#if err}<span class="err">{err}</span>{/if}
       {#if showList}
         <ul class="suggest" id="search-suggestions" role="listbox">
-          {#each suggestions as d, i (d.address)}
+          {#each suggestions as d, i (d.name + d.address)}
             <li role="option" aria-selected={i === sel}>
               <!-- mousedown, not click: the input's blur would close the list before a click lands -->
               <button
