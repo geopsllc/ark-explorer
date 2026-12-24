@@ -113,23 +113,20 @@
    */
   const queue = $derived.by(() => {
     const r = live.round?.number ?? 0;
-    if (!r || !checkRound) return new Map<string, { first: boolean; ms: number; round: number; recorded: boolean }>();
+    if (!r || !checkRound) return new Map<string, { ms: number; round: number; recorded: boolean }>();
     const seated = active.filter((d) => d.voteRank && d.pending?.role !== "leaving").map((d) => d.voteRank!).sort((a, b) => b - a);
     const waiting = standby.filter((d) => d.voteRank && !d.isResigned && d.pending?.role !== "entering").sort((a, b) => a.voteRank! - b.voteRank!);
-    const out = new Map<string, { first: boolean; ms: number; round: number; recorded: boolean }>();
+    const out = new Map<string, { ms: number; round: number; recorded: boolean }>();
     const at = (round: number) => slotMs(roundFirstSlot(round));
-    let k = 0;
     for (const d of standby.filter((d) => d.pending?.role === "entering")) {
       const lastCheck = lastCheckRoundOf(r);
       const apply = Math.max(live.round?.confirmed ? r + 1 : r, lastCheck + SWAP_APPLY_ROUNDS);
-      out.set(d.address, { first: k === 0, ms: at(apply), round: apply, recorded: true });
-      k++;
+      out.set(d.address, { ms: at(apply), round: apply, recorded: true });
     }
     waiting.forEach((d, i) => {
       if (i < seated.length && d.voteRank! < seated[i]) {
         const round = checkRound + i * chain.electionCheckRounds + SWAP_APPLY_ROUNDS;
-        out.set(d.address, { first: k === 0, ms: at(round), round, recorded: false });
-        k++;
+        out.set(d.address, { ms: at(round), round, recorded: false });
       }
     });
     return out;
@@ -258,8 +255,8 @@
                     {@const q = queue.get(d.address)!}
                     <span
                       class="pill rp"
-                      class:green={q.first}
-                      class:accent={!q.first}
+                      class:green={q.recorded}
+                      class:accent={!q.recorded}
                       title={q.recorded
                         ? `Takes a seat at round ${formatInt(q.round)}: recorded by the election check at block #${formatInt(d.pending?.height ?? 0)}`
                         : `Seat expected at round ${formatInt(q.round)}, if the check of round ${formatInt(q.round - SWAP_APPLY_ROUNDS)} still ranks it in`}
