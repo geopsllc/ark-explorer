@@ -696,6 +696,9 @@ export async function startLive() {
   running = true;
   setInterval(() => {
     live.now = nowMs();
+    // the next block falls due before the next tick: tick right then, "Now" may last only ~0.5 s
+    const due = headMs() + roundArrivalMs(roundInProgress(live.now)) - live.now;
+    if (live.head && due > 0 && due < 500) setTimeout(() => (live.now = nowMs()), due + 1);
     if (live.status === "live" && Date.now() - live.lastSuccess > (usable() ? 26_000 : 20_000)) live.status = "delayed";
     // the public API takes over (or stops): the pollers look at usable() themselves
     const was = live.gateway;
@@ -785,21 +788,15 @@ function roundInProgress(now: number): number {
 }
 
 /**
- * A turn shows as "Now" from shortly after its block is due, not from the moment the previous
- * block arrived: blocks are timestamped exactly blockTime (8 s) apart and RPC nodes show them
- * 1.2-3 s after their timestamp, so "Now" lasts about a second before the block pops up, as on
- * ARK Core mainnet. Until then the turn counts down like any other.
- */
-const DUE_DELAY_MS = 800;
-
-/**
  * The turn whose consensus round is running now (see roundview.ts), and whether its block is due
- * yet. `round` is the consensus round of the next block number (0 = no miss so far).
+ * yet: a turn shows as "Now" from its block's timestamp, when its countdown reaches 0, until the
+ * block arrives (~0.5 s later from the gateway, ~1 s from RPC). `round` is the consensus round of
+ * the next block number (0 = no miss so far).
  */
 export function currentTurn(now: number): { slot: number; round: number; due: boolean } {
   const r = roundInProgress(now);
   const slot = (live.round?.nextSlot ?? 0) + r;
-  return { slot, round: r, due: !!live.head && now - headMs() >= roundArrivalMs(r) + DUE_DELAY_MS };
+  return { slot, round: r, due: !!live.head && now - headMs() >= roundArrivalMs(r) };
 }
 
 /**
@@ -817,8 +814,8 @@ export function currentSlot(now: number): number {
 export function slotStartMs(slot: number, now: number): number {
   const tipMs = headMs();
   const { slot: cur, round: r } = currentTurn(now);
-  if (slot < cur) return tipMs + (r ? roundArrivalMs(r - 1) : 0) + DUE_DELAY_MS;
-  return tipMs + roundArrivalMs(r) + (slot - cur) * chain.blocktime * 1000 + DUE_DELAY_MS;
+  if (slot < cur) return tipMs + (r ? roundArrivalMs(r - 1) : 0);
+  return tipMs + roundArrivalMs(r) + (slot - cur) * chain.blocktime * 1000;
 }
 
 export { chain };
