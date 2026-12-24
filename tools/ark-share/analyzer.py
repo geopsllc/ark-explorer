@@ -735,7 +735,7 @@ def estimate_delay(samples, est, rate_per_s, V, voters):
 
 
 def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None,
-            side=None, transfers_only=False, v_window=None, joined=None, v_runs=None, w_runs=None, o_runs=None):
+            side=None, transfers_only=False, v_window=None, joined=None, v_runs=None, w_runs=None, o_runs=None, j_runs=None):
     """side: {address: amount} single transfers sent during the window by a multipayment payer
     (operator income). transfers_only: the payer pays everyone with single transfers."""
     side = side or {}
@@ -781,6 +781,10 @@ def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None
             seen[a] += 1
     total_out = sum(p for a, p in paid.items() if a != addr)
     due100 = {a: F * b / V for a, b in voters.items()}      # a voter's cut at 100%
+    # a voter who joined in the window is owed only from then on (method 8): j_runs = its part of
+    # each interval's forged
+    for a, js in (j_runs or {}).items():
+        due100[a] = sum(x * p["forged"] for x, p in zip(js, forged["per_run"]))
 
     basis = forged["per_run"]
 
@@ -990,6 +994,7 @@ def analyze(delegate, voters, runs_window, boundary_run, forged, now, payer=None
         "minimum": minimum,
         "over_rate": [{"address": a, "pct_votes": round(100 * voters[a] / V, 1),
                        "rate": round(100 * ratios[a][0], 1),
+                       "pct_forged": round(100 * paid[a] / F, 1),
                        "fixed_ark_per_run": per_run_amounts[a][0] / SATOSHI if a in fixed else None}
                       for a in sorted(over, key=lambda a: -voters[a]) if voters[a] >= 0.01 * V],
         "excluded": {"count": len(excluded), "pct_votes": round(100 * sum(excluded.values()) / V, 1)},
@@ -1032,8 +1037,8 @@ def classify(res, med_gap):
                      f"({m['pct_votes']}% of votes); the smallest paid voter has {hi:g} TARK")
     for o in res["over_rate"]:
         fx = f", fixed {o['fixed_ark_per_run']:g} TARK/run" if o["fixed_ark_per_run"] else ""
-        flags.append(f"voter {o['address']} ({o['pct_votes']}% of votes) paid {o['rate']}%{fx}: "
-                     f"the part above the share counts as operator")
+        flags.append(f"voter {o['address']} ({o['pct_votes']}% of votes) gets {o['pct_forged']}% of forged{fx}: "
+                     f"the part above its share counts as operator")
     if res.get("fees_kept"):
         flags.append("shares block rewards only (keeps the fees)")
     if res.get("own_votes"):
@@ -1206,9 +1211,20 @@ def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=
     # current voters who (re)joined during or after the window are not owed for all of it; former
     # voters are left out of redirect matching the same way
     joined = {w for w in voters if (latest_join(votes.get(w, []), pk) or 0) > t0} | set(former)
+    # what those joiners were owed, from when they joined (hash: the wallet collecting the operator's
+    # 25% started voting a day before the window's end and was credited for all of it: 79% to voters)
+    j_runs = {}
+    for w in joined & set(voters):
+        ws = []
+        for a, b in zip(run_ts, run_ts[1:]):
+            a, b = a - shift, b - shift
+            cuts = [a] + sorted({t for t in ev_ts + [ts for ts, _ in mv.get(w, ())] if a < t < b}) + [b]
+            ws.append(sum((bal_at(w, x) if voting(w, y) else 0) / max(votes_at(x), 1) * (y - x)
+                          for x, y in zip(cuts, cuts[1:])) / max(1, b - a))
+        j_runs[w] = ws
     res = analyze(delegate, w_voters, win, brun, forged, now, payer=payer, side=dict(side),
                   transfers_only=transfers_only, v_window=v_win,
-                  joined=joined, v_runs=v_runs, w_runs=w_runs, o_runs=o_runs)
+                  joined=joined, v_runs=v_runs, w_runs=w_runs, o_runs=o_runs, j_runs=j_runs)
     # former voters the last payout left out: the pool pays only wallets still voting at payout
     # time, so the time since their last payout is kept (itsanametoo: a 432k voter that left 7 h
     # before the daily payout got nothing for its last 17 h)
