@@ -22,6 +22,8 @@ export interface Block {
   gasUsed: number;
   /** bitmask (decimal string) of the validators that signed the commit */
   validatorSet?: string;
+  /** validators that missed a turn before it (only on blocks from the gateway) */
+  missed?: string[];
 }
 
 export interface Transaction {

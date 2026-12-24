@@ -256,6 +256,33 @@ export function mapValidator(v: any): Delegate {
   };
 }
 
+/** Votes as a percentage of the supply (the API's validatorApproval, which the gateway leaves out). */
+export const approvalOf = (votes: string, supply: bigint | null) => (supply ? Number((BigInt(votes) * 1_000_000n) / supply) / 10_000 : 0);
+
+/** A validator of the gateway's snapshot. */
+export function mapGatewayValidator(v: any, supply: bigint | null): Delegate {
+  const address = checksum(v.address);
+  const votes = String(v.votes || "0");
+  const fees = String(v.fees || "0");
+  const rewards = String(v.rewards || "0");
+  return {
+    username: v.username || unnamed(address),
+    address,
+    publicKey: address,
+    votes,
+    rank: v.rank ?? 0,
+    isResigned: !!v.resigned,
+    blocks: {
+      produced: v.produced ?? 0,
+      last: v.last ? { id: v.last.hash, height: Number(v.last.number), timestamp: timestamp(v.last.timestamp) } : undefined,
+    },
+    production: { approval: approvalOf(votes, supply) },
+    forged: { fees, rewards, total: String(BigInt(fees) + BigInt(rewards)) },
+    voters: v.voters,
+    blsPublicKey: v.bls || undefined,
+  };
+}
+
 // ---------- EIP-55 checksum (keccak-256) ----------
 
 const RC = [

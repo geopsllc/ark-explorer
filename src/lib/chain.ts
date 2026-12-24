@@ -35,6 +35,8 @@ export const chain = {
   genesis: 0,
   /** runs of rounds of one size, oldest first (set by initChain) */
   segments: [] as Segment[],
+  /** `segments` go back to round 1; false when only the rounds since the gateway's snapshot are known */
+  whole: false,
 };
 
 export const roundOf = (height: number) => roundOfHeight(chain.segments, height);
@@ -103,6 +105,7 @@ function apply(id: ChainId) {
   chainHash = id.hash;
   chain.genesis = id.genesis;
   chain.segments = id.segments;
+  chain.whole = true;
   chain.activeDelegates = id.segments.at(-1)!.size;
 }
 
@@ -114,7 +117,13 @@ export function onRoundsChanged(fn: (fromHeight: number) => void) {
 
 function changeSegments(id: ChainId) {
   const from = changedFrom(chain.segments, id.segments);
-  if (from === null) return;
+  // the rounds known so far were right, only the older ones were missing
+  const completed = !chain.whole && chain.segments.every((s) => matches(id.segments, { round: s.round, height: s.height, size: s.size }));
+  if (from === null || completed) {
+    if (chain.whole) return;
+    apply(id);
+    return save(chainKey, id);
+  }
   apply(id);
   save(chainKey, id);
   for (const fn of roundListeners) fn(from);
@@ -129,7 +138,7 @@ const CHECK_GAP_MS = 5_000;
  */
 export function checkRounds(priority: Priority = "background"): Promise<void> {
   if (checking) return checking;
-  if (!chain.genesis || Date.now() - lastCheck < CHECK_GAP_MS) return Promise.resolve();
+  if (!chain.genesis || !chain.whole || Date.now() - lastCheck < CHECK_GAP_MS) return Promise.resolve();
   lastCheck = Date.now();
   checking = (async () => {
     const latest = await latestRecord(priority);
@@ -152,9 +161,9 @@ let checked = false;
  * reloads the page, other round sizes are taken over on the fly.
  */
 export function initChain(priority: Priority = "interactive"): Promise<void> {
-  if (chain.genesis) return Promise.resolve();
+  if (chain.genesis && chain.whole) return Promise.resolve();
   const cached = load<ChainId>(chainKey);
-  if (cached?.genesis && cached.segments?.length) {
+  if (!chain.genesis && cached?.genesis && cached.segments?.length) {
     apply(cached);
     if (!checked) {
       checked = true;
@@ -172,12 +181,53 @@ export function initChain(priority: Priority = "interactive"): Promise<void> {
   }
   initing ??= readChain(priority)
     .then((id) => {
+      if (chain.genesis) return changeSegments(id);
       apply(id);
       save(chainKey, id);
     })
     .finally(() => (initing = null));
   return initing;
 }
+
+/**
+ * Take over a round the gateway describes, without a request. On a first visit only this round's
+ * boundaries are known then (chain.whole is false): enough for live data; initChain reads the rest
+ * when a page needs an older round or the public API takes over.
+ */
+export function adoptRound(genesis: number, r: { number: number; start: number; validators: string[] }, hash = "") {
+  const record: RoundRecord = { round: r.number, height: r.start, size: r.validators.length };
+  const known = load<ChainId>(chainKey);
+  const other = (g: number, h: string) => g !== genesis || (!!hash && !!h && h !== hash);
+  if (chain.genesis ? other(chain.genesis, chainHash) : known?.genesis && other(known.genesis, known.hash)) {
+    // the testnet was reset: nothing cached is of use
+    forgetChain();
+    if (chain.genesis) return location.reload();
+  } else if (!chain.genesis && known?.segments?.length) apply(known);
+  if (!chain.genesis || !matches(chain.segments, record)) {
+    const segment: Segment = { round: r.number, height: r.start, size: record.size };
+    const last = chain.segments.at(-1);
+    // the round right after a known one: a milestone changed the size here
+    const follows = !!last && roundOf(r.start - 1) === r.number - 1 && roundStart(r.number) === r.start && r.number > last.round && newestRound === r.number - 1;
+    const segments = follows ? [...chain.segments, segment] : [segment];
+    const whole = follows && chain.whole;
+    const from = chain.genesis ? changedFrom(chain.segments, segments) : null;
+    chain.genesis = genesis;
+    chain.segments = segments;
+    chain.activeDelegates = record.size;
+    chain.whole = whole;
+    if (whole) save(chainKey, { genesis, hash: chainHash, segments });
+    if (from !== null) for (const fn of roundListeners) fn(from);
+  }
+  if (hash) chainHash = hash;
+  newestRound = r.number;
+  // replaces an order cached under the same number (another rotation, or the chain before a reset)
+  orderCache.set(r.number, Promise.resolve(r.validators));
+  remember([[r.number, r.validators]]);
+}
+/** the last round adoptRound took over */
+let newestRound = 0;
+/** The round's order is here already: roundOrder needs no request. */
+export const hasRoundOrder = (round: number) => orderCache.has(round);
 
 const orderCache = new Map<number, Promise<string[]>>();
 const storeKey = `${STORE}:rounds`;

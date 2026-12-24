@@ -9,7 +9,7 @@
   import TransactionPage from "./pages/Transaction.svelte";
   import WalletPage from "./pages/Wallet.svelte";
   import Wallets from "./pages/Wallets.svelte";
-  import { PRIMARY_API, TITLE } from "./lib/site";
+  import { GATEWAY, PRIMARY_API, TITLE } from "./lib/site";
   import { live, startLive } from "./lib/live.svelte";
   import { startDirectory, startMissedScan } from "./lib/delegates.svelte";
   import { startKnown } from "./lib/known.svelte";
@@ -67,6 +67,7 @@
 {/if}
 <footer>
   {TITLE} · open source · not affiliated with ARK · data from
+  {#if live.gateway}<span class="mono">{GATEWAY.replace(/^https?:\/\//, "")}</span> and{/if}
   <span class="mono">{PRIMARY_API.replace(/^https?:\/\//, "")}</span>
 </footer>
 

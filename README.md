@@ -2,7 +2,7 @@
 
 A fast, lightweight, self-hostable block explorer for the **ARK Mainsail testnet** (ARK's new BFT, EVM-based chain).
 It is a static site: build it once, copy the `dist/` folder to any webserver, done. There is no backend, database or
-indexer to run; every visitor's browser reads the public Mainsail API (`testnet.mainsailhq.com/api`) directly.
+indexer to run; every visitor's browser reads the ARK Gateway (`msi.geops.net`) and the public Mainsail API (`testnet.mainsailhq.com/api`) directly.
 
 Live instance: **https://mainsail.geops.net**
 
@@ -11,7 +11,7 @@ This is the `mainsail` branch of [ARK Explorer](https://github.com/geopsllc/ark-
 branch.
 
 > **Independent community project.** Not affiliated with, endorsed by or supported by ARK.io / ARK SCIC. "ARK" and
-> "Mainsail" are used only to describe the blockchain this tool reads. Data comes from the public Mainsail testnet API
+> "Mainsail" are used only to describe the blockchain this tool reads. Data comes from the ARK Gateway and the public Mainsail testnet API
 > and is shown as-is, without warranty (see the [MIT license](LICENSE)). Testnet tokens (shown as **TARK**) have no
 > value.
 
@@ -69,7 +69,11 @@ Mainsail differs from ARK Core in ways an explorer has to follow (all checked ag
 `npm run test:rounds` replays the testnet's recent rounds through the round logic and checks every block's turn,
 every miss and every skipped turn against what the chain recorded (plus synthetic edge cases).
 
-Requests: normal use costs 2-3 RPC and 1-2 REST requests per block; the first visit scans the last 24 h for missed
+Live data comes from the [ARK Gateway](https://msi.geops.net/v1/health): one snapshot and one stream per browser, no public
+API requests (`src/lib/gateway.ts`). When it is unreachable, refuses the stream or falls over 24 s behind, the browser polls
+the public API until it is back. History and detail pages always use the public API.
+
+Requests without the gateway: normal use costs 2-3 RPC and 1-2 REST requests per block; the first visit scans the last 24 h for missed
 turns in the background (about 110 REST requests, 4 at a time: a few seconds, cached afterwards). Every request goes
 through a per-host budget with priorities (the page you are looking at first, then the live poller, then background
 work). One visible tab polls and shares new blocks with your other tabs; hidden tabs stop polling.
@@ -175,6 +179,7 @@ file. The few settings live in [`src/lib/site.ts`](src/lib/site.ts), and changin
 |---|---|---|
 | `TITLE` | `Mainsail Explorer` | Name shown in the header. The browser tab title is in `index.html`. |
 | `SYMBOL` | `TARK` | Currency name shown after amounts. |
+| `GATEWAY` | `https://msi.geops.net` | Snapshot and live stream; `""` uses the public API only (or build with `VITE_GATEWAY=`). |
 | `REQUEST_BUDGET` | `600` | REST requests per minute one browser may send (the testnet REST API enforces no limit). |
 | `RPC_BUDGET` | `120` | JSON-RPC requests per minute (the RPC endpoint allows 150 per IP per 60 s). |
 | `MISSED_WINDOW_HOURS` | `24` | How far back missed turns are counted. Each hour costs ~5 extra requests on a visitor's first visit. |
@@ -206,6 +211,7 @@ npm run test:rounds   # replay recent testnet rounds through the round logic (ne
 |---|---|
 | `src/lib/api.ts` | Request budget, priorities, timeouts, retries and deep paging |
 | `src/lib/ms.ts` | Mainsail adapter: blocks, transactions (ABI decoding), wallets and validators; EIP-55 checksums |
+| `src/lib/gateway.ts` | Gateway snapshot, stream, resume and fallback |
 | `src/lib/live.svelte.ts` | RPC tip watcher, REST block poller, leader tab election, live state and turn timing |
 | `src/lib/chain.ts` | Round math, genesis height and the rounds' proposal orders |
 | `src/lib/roundview.ts` | Who proposes which turn of the round, extra turns, misses, skipped turns and forging health (pure functions) |

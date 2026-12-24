@@ -175,7 +175,7 @@
       {/if}
     </form>
     <div class="right-side">
-      <span class="pill {statusClass}" title={stalled ? "The API answers, but the chain has made no block for over a minute" : live.error || (live.leader ? "This tab polls the API" : "Another tab polls the API and shares updates")}>
+      <span class="pill {statusClass}" title={stalled ? "The API answers, but the chain has made no block for over a minute" : live.error || (live.gateway ? "Live from the gateway" : live.leader ? "This tab polls the API" : "Another tab polls the API and shares updates")}>
         <span class="dot" class:pulse={live.status === "live" && !stalled}></span>
         {stalled ? "Stalled" : statusText[live.status]}
         {#if live.head}<a class="height" href="#/block/{live.head.height}">#{formatInt(live.head.height)}</a>{/if}

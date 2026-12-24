@@ -1,6 +1,9 @@
 /**
  * Validator directory, voter counts and missed-block tracking.
  *
+ * With the ARK Gateway (gateway.ts) all of it comes from the snapshot and the stream, without a
+ * request. The plan below is for when the public API has to be used.
+ *
  * Request plan (the public API allows 200 requests/min per IP):
  * - Directory: /validators, 2 pages of 100 (the testnet has ~100 validators). Page 1 is loaded
  *   first and refreshed whenever a block brings transactions (votes and transfers move vote
@@ -19,12 +22,13 @@
  */
 import { get } from "./api";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
-import { chain, onRoundsChanged, roundOf, roundOrder } from "./chain";
+import { chain, initChain, onRoundsChanged, roundOf, roundOrder } from "./chain";
 import { healthFromStreak, missedBefore } from "./roundview";
-import { live, nowMs, onNewBlocks } from "./live.svelte";
+import { usable, type GwSnapshot } from "./gateway";
+import { gatewayListeners, gatewayStart, live, nowMs, onNewBlocks } from "./live.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
-import { mapBlock, mapValidator } from "./ms";
+import { approvalOf, mapBlock, mapGatewayValidator, mapValidator, MS_GROUP, MS_TYPE } from "./ms";
 import { txVotes } from "./txinfo";
 import type { Block, Delegate, Transaction } from "./types";
 
@@ -201,6 +205,47 @@ function onVoteMoves(blocks: Block[], txs: Transaction[]) {
     }, Math.max(0, topAt + MOVES_GAP_MS - Date.now()));
 }
 
+// ---------- validators from the gateway ----------
+gatewayListeners.snapshot = (s, tip) => {
+  const rows = s.validators.map((v) => mapGatewayValidator(v, live.supply));
+  const keep = new Set(rows.map((r) => r.publicKey));
+  dir.list = dir.list.filter((d) => keep.has(d.publicKey));
+  topShown = topSent; // answers of the public API still on their way are older
+  merge(rows);
+  dir.loaded = dir.complete = true;
+  persist();
+  adoptMissed(s, tip);
+};
+
+gatewayListeners.votes = (changed) => {
+  const rows: Delegate[] = [];
+  for (const v of changed) {
+    const old = delegateByAddress(v.address);
+    const d = old ? { ...$state.snapshot(old) as Delegate } : mapGatewayValidator(v, live.supply);
+    Object.assign(d, { votes: String(v.votes), voters: v.voters, rank: v.rank, isResigned: v.resigned, blsPublicKey: v.bls || undefined });
+    d.production = { approval: approvalOf(d.votes, live.supply) };
+    rows.push(d);
+    if (!old) void readName(d.address);
+  }
+  merge(rows);
+};
+
+/** The stream does not say names: read one when a validator is new or changed it (rare). */
+async function readName(address: string) {
+  try {
+    const { username } = mapValidator((await get(`/validators/${address}`, "background")).data);
+    const d = delegateByAddress(address);
+    if (!d || d.username === username) return;
+    d.username = username;
+    merge([]);
+    persist();
+  } catch {}
+}
+
+gatewayListeners.lost = () => {
+  if (Date.now() - topAt > 10_000) void refreshTop("interactive");
+};
+
 /** Start the directory: cached copy first (instant), then the API. */
 export function startDirectory() {
   const cached = load<{ at: number; complete: boolean; list: Delegate[] }>(dirKey());
@@ -210,36 +255,62 @@ export function startDirectory() {
     dir.complete = cached.complete;
     index();
   }
+  void gatewayStart.then((ok) => {
+    if (!ok) readDirectory(cached);
+  });
+  followDirectory();
+}
+
+function readDirectory(cached: { at: number; complete: boolean } | null) {
   const stale = !cached || Date.now() - cached.at > DIRECTORY_TTL || !cached.complete;
 
   if (stale) fullLoad = loadAll().catch(() => {});
   else refreshTop("background");
+}
+
+/** Adds blocks to their validators' totals; blocks counted before change nothing. */
+function countBlocks(blocks: Block[]) {
+  for (const b of blocks) {
+    const d = byPk.get(b.generator.address.toLowerCase());
+    if (d && (!d.blocks.last || d.blocks.last.height < b.height)) {
+      d.blocks.produced++;
+      d.blocks.last = { id: b.id, height: b.height, timestamp: b.timestamp };
+      d.forged = {
+        fees: String(BigInt(d.forged.fees) + BigInt(b.forged.fee)),
+        rewards: String(BigInt(d.forged.rewards) + BigInt(b.forged.reward)),
+        total: String(BigInt(d.forged.total) + BigInt(b.forged.total)),
+      };
+    }
+  }
+}
+gatewayListeners.blocks = countBlocks;
+
+function followDirectory() {
   // blocks are not followed while the tab is hidden: read the votes again when it is back
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && Date.now() - topAt > 10_000) refreshTop("interactive");
+    // (a moment later: the gateway usually has it all by then)
+    setTimeout(() => {
+      if (!document.hidden && !usable() && Date.now() - topAt > 10_000) refreshTop("interactive");
+    }, 1000);
   });
   setInterval(() => {
-    if (!document.hidden && !fullLoad) fullLoad = loadAll().catch(() => {}).finally(() => (fullLoad = null));
+    if (!document.hidden && !usable() && !fullLoad) fullLoad = loadAll().catch(() => {}).finally(() => (fullLoad = null));
   }, DIRECTORY_TTL);
 
   // votes move with transactions: refresh the top page when a block brings some, and at each
   // round change (block rewards move them too)
   let lastRound = 0;
   onNewBlocks((blocks, txs) => {
-    onVoteMoves(blocks, txs);
-    for (const b of blocks) {
-      const d = byPk.get(b.generator.address.toLowerCase());
-      if (d && (!d.blocks.last || d.blocks.last.height < b.height)) {
-        d.blocks.produced++;
-        d.blocks.last = { id: b.id, height: b.height, timestamp: b.timestamp };
-      }
-    }
+    const polled = !usable();
+    if (polled) onVoteMoves(blocks, txs);
+    else for (const t of txs) if (t.typeGroup === MS_GROUP && !t.failed && (t.type === MS_TYPE.usernameRegistration || t.type === MS_TYPE.usernameResignation) && delegateByAddress(t.sender)) void readName(t.sender);
+    countBlocks(blocks);
     // ranks come with every block: read them at a round's last block, so the new ranking is up before
     // the next round's first one, and once more at that block (a node behind the load balancer may
     // lag). Every visible tab does (not just the polling one).
     const tip = blocks[blocks.length - 1].height;
     const r = roundOf(tip);
-    if (!document.hidden && (roundOf(tip + 1) !== r || (lastRound && r !== lastRound))) refreshTop("interactive");
+    if (polled && !document.hidden && (roundOf(tip + 1) !== r || (lastRound && r !== lastRound))) refreshTop("interactive");
     lastRound = r;
   });
 }
@@ -260,6 +331,8 @@ interface Point {
   ms: number;
   round: number;
   proposer: string;
+  /** who missed before it, when the gateway said so */
+  missed?: string[];
 }
 interface ScanState {
   lo: number; // lowest scanned height
@@ -293,7 +366,12 @@ const latestRound = () => (live.tip ? roundOf(live.tip.height) : 0);
 async function eventsIn(points: Point[]): Promise<MissedEvent[]> {
   const out: MissedEvent[] = [];
   for (const p of points) {
+    if (p.missed) {
+      p.missed.forEach((a, k) => out.push({ ms: p.ms, height: p.height, k, pk: a.toLowerCase() }));
+      continue;
+    }
     if (!p.round) continue;
+    if (!chain.whole) await initChain("background");
     const list = await roundOrder(roundOf(p.height), "bulk", latestRound());
     missedBefore(list, { height: p.height, id: "", proposer: p.proposer, round: p.round }).forEach((a, k) =>
       out.push({ ms: p.ms, height: p.height, k, pk: a.toLowerCase() }),
@@ -338,7 +416,7 @@ function recount() {
   save(scanKey(), scan);
 }
 
-const toPoint = (b: Block): Point => ({ height: b.height, ms: b.timestamp.unix * 1000, round: b.round, proposer: b.generator.address });
+const toPoint = (b: Block): Point => ({ height: b.height, ms: b.timestamp.unix * 1000, round: b.round, proposer: b.generator.address, missed: b.missed });
 
 async function rangeAsc(from: number, to: number, priority: "bulk" | "background" = "bulk") {
   const body = await get(`/blocks?number.from=${from}&number.to=${to}&orderBy=number:asc&limit=100`, priority);
@@ -383,6 +461,8 @@ const windowBlocks = () => Math.round(windowMs() / 1000 / chain.blocktime);
  * reloads the recent blocks without announcing them, and a follower tab may miss messages.
  */
 async function catchUp(): Promise<void> {
+  // the recent blocks are here already
+  if (scan) await extend(live.blocks.map(toPoint).reverse()).catch(() => false);
   for (let tries = 0; scan && live.tip && scan.hi < live.tip.height && tries < 50; ) {
     // too far behind to fill (more than the window): start over from the tip
     if (live.tip.height - scan.hi > windowBlocks()) {
@@ -442,14 +522,43 @@ async function fillBack() {
   }
 }
 
+/** The gateway's snapshot has the whole window's missed turns: nothing to scan. */
+let adopted = false;
+function adoptMissed(s: GwSnapshot, tip: Block) {
+  if (!s.missed.complete) return; // its history is too short yet: scan as without it
+  adopted = true;
+  const state: ScanState = {
+    lo: s.from,
+    loMs: Math.min(s.missed.since, nowMs() - windowMs()),
+    hi: tip.height,
+    hiMs: tip.timestamp.unix * 1000,
+    events: s.missed.turns.map(([height, k, ms, address]) => ({ height, k, ms, pk: address.toLowerCase() })),
+  };
+  void enqueue(async () => {
+    scan = state;
+    recount();
+    await catchUp(); // blocks polled before the snapshot came
+  });
+}
+gatewayListeners.fix = (b) => {
+  const d = delegateByAddress(b.generator.address);
+  if (d?.blocks.last?.height === b.height) d.blocks.last = { id: b.id, height: b.height, timestamp: b.timestamp };
+  void enqueue(async () => {
+    if (!scan || b.height > scan.hi || b.height < scan.lo) return;
+    scan.events = [...scan.events.filter((e) => e.height !== b.height), ...(await eventsIn([toPoint(b)]))];
+    recount();
+  });
+};
+
 export async function startMissedScan() {
   missed.windowHours = MISSED_WINDOW_HOURS;
   const tip = live.tip;
   if (!tip || scanning) return;
   scanning = true;
-  scan = load<ScanState>(scanKey());
+  if (!adopted) scan = load<ScanState>(scanKey());
+  await queue; // a snapshot being taken over
   // stale or broken cache: start over
-  if (!scan || typeof scan.hiMs !== "number" || scan.hi > tip.height || tip.height - scan.hi > windowBlocks()) scan = null;
+  if (!adopted && (!scan || typeof scan.hiMs !== "number" || scan.hi > tip.height || tip.height - scan.hi > windowBlocks())) scan = null;
   await enqueue(async () => {
     if (!scan && !(await freshScan())) return;
     recount();

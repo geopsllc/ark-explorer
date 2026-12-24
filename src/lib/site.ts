@@ -1,8 +1,13 @@
-// ARK Mainsail testnet only, always through the official public API.
+// ARK Mainsail testnet only: live data from the ARK Gateway, the rest from the official public API.
 
 export const TITLE = "Mainsail Explorer";
 export const NETWORK = "Mainsail testnet";
 export const PRIMARY_API = "https://testnet.mainsailhq.com/api";
+/**
+ * The ARK Gateway: snapshot and live stream, the main source of live data (see gateway.ts). The
+ * public API is used for history and whenever this one is not available. "" turns it off.
+ */
+export const GATEWAY: string = import.meta.env.VITE_GATEWAY ?? "https://msi.geops.net";
 /** The transaction pool API (unconfirmed transactions live here, not in the main API). */
 export const POOL_API = "https://testnet.mainsailhq.com/tx/api";
 /** Currency glyph shown after amounts: TѦ, as in ARK Wallet (the token is TARK). */

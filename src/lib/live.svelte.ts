@@ -1,6 +1,10 @@
 /**
  * Near-live chain state: the tip, recent blocks/transactions and the current round.
  *
+ * Main source: the ARK Gateway's snapshot and stream (gateway.ts). While it is `usable()` nothing
+ * below polls. Without it (unreachable, refused, or its newest block is over 24 s old) the public
+ * API is polled as follows, until the gateway is back.
+ *
  * Two sources (measured on the rc.10 testnet, 2026-12-20, 13 blocks):
  * - the node's JSON-RPC (eth_getBlockByNumber "latest") has a block 0.5-1 s after its timestamp.
  *   It is load-balanced over nodes that can be a block apart, so "latest" sometimes goes back
@@ -19,8 +23,9 @@
  * stop polling and catch up when they become visible again.
  */
 import { ApiError, get, RateLimitError, rpc } from "./api";
+import { gatewayHeight, lead, startGateway, streaming, takeEvent, usable, type GwBlock, type GwEvent, type GwRound, type GwSnapshot } from "./gateway";
 import { STORE } from "./site";
-import { chain, checkRounds, initChain, onRoundsChanged, roundArrivalMs, roundGraceMs, roundOf, roundOrder, roundSize, roundStart } from "./chain";
+import { adoptRound, chain, checkRounds, hasRoundOrder, initChain, onRoundsChanged, roundArrivalMs, roundGraceMs, roundOf, roundOrder, roundSize, roundStart } from "./chain";
 import { checksum, CONSENSUS, mapBlock, mapTx } from "./ms";
 import { addBlock, buildRound, cloneRound, inferRound, type RoundBlock, type RoundInfo } from "./roundview";
 import { load, remove, save } from "./storage";
@@ -62,6 +67,8 @@ export const live = $state({
   status: "connecting" as LiveStatus,
   error: "",
   leader: false,
+  /** the gateway is the source right now (false: the public API is polled) */
+  gateway: false,
   /** corrected wall clock in ms, ticks every 500 ms */
   now: Date.now(),
   clockOffset: 0,
@@ -78,6 +85,19 @@ export function onNewBlocks(fn: Listener): () => void {
   listeners.add(fn);
   return () => listeners.delete(fn);
 }
+
+/** What the gateway sends besides new blocks; delegates.svelte.ts listens. */
+export const gatewayListeners = {
+  snapshot: (_s: GwSnapshot, _tip: Block) => {},
+  /** validators whose votes, voters or rank changed */
+  votes: (_rows: any[]) => {},
+  /** every streamed block, also one the public API had already shown */
+  blocks: (_list: Block[]) => {},
+  /** a block sent before with an estimated round or time */
+  fix: (_b: Block) => {},
+  /** the public API takes over */
+  lost: () => {},
+};
 
 export const nowMs = () => Date.now() + live.clockOffset;
 
@@ -226,6 +246,16 @@ onRoundsChanged(() => {
   setTimeout(() => syncRound().catch(() => {}), 0);
 });
 
+/** Give the gateway a moment to send round `next`; ask the public API if it does not come. */
+let awaited = 0;
+function awaitRound(next: number) {
+  if (awaited === next) return;
+  awaited = next;
+  setTimeout(() => {
+    if (!hasRoundOrder(next)) roundOrder(next, "live").then(() => syncRound()).catch(() => (awaited = 0));
+  }, 3000);
+}
+
 /** Make `live.round` describe the round of the next block (after the head). */
 let roundLoading: Promise<void> | null = null;
 async function syncRound(): Promise<void> {
@@ -234,6 +264,8 @@ async function syncRound(): Promise<void> {
   const next = roundOf(Math.max(tip.height, live.head?.height ?? 0) + 1);
   const start = roundStart(next);
   if (restRound?.number === next && restRound.count === Math.max(0, tip.height - start + 1)) return showRound();
+  // the gateway sends the next round's order right after the round's last block
+  if (usable() && !hasRoundOrder(next) && gatewayHeight() >= tip.height) return awaitRound(next);
   if (roundLoading) return roundLoading;
   roundLoading = (async () => {
     try {
@@ -302,7 +334,7 @@ async function contractOrder(): Promise<string[]> {
 function recordRawOrder(round: number) {
   const lastHeight = roundStart(round + 1) - 1;
   // RPC nodes run up to a block apart: stay clear of the round's last block
-  if (rawOrders.has(round) || rawPending.has(round) || (live.head?.height ?? 0) > lastHeight - 3) return;
+  if (usable() || rawOrders.has(round) || rawPending.has(round) || (live.head?.height ?? 0) > lastHeight - 3) return;
   rawPending.add(round);
   contractOrder()
     .then((list) => {
@@ -344,6 +376,75 @@ async function predictRound(next: number): Promise<boolean> {
   return true;
 }
 
+// ---------- the gateway ----------
+let gatewayTried: (ok: boolean) => void = () => {};
+/** Resolves once the gateway's first snapshot is in (true) or the public API has to be used (false). */
+export const gatewayStart = new Promise<boolean>((r) => (gatewayTried = r));
+
+const mapGwBlock = (d: GwBlock): Block => ({ ...mapBlock(d.block), missed: d.missed });
+const mapGwTxs = (d: GwBlock, b: Block) => inBlock(d.transactions.map(mapTx), b);
+
+function setSupply(supply: string | null, height: number) {
+  if (!supply || height < live.supplyHeight) return;
+  live.supply = BigInt(supply);
+  live.supplyHeight = height;
+}
+
+function applySnapshot(s: GwSnapshot) {
+  adoptRound(s.genesis, s.round, s.genesisHash);
+  const blocks = s.blocks.map(mapBlock);
+  const top = blocks[0];
+  // the public API may have shown newer blocks already: those stay on top
+  const newer = live.tip && live.tip.height - top.height < 20 ? live.blocks.filter((b) => b.height > top.height) : [];
+  const txs = s.transactions.map((t) => Object.assign(mapTx(t), { height: Number(t.blockNumber) }));
+  const newerTxs = live.txs.filter((t) => newer.some((b) => b.id === t.blockId));
+  live.tip = null;
+  live.head = null;
+  live.blocks = [];
+  heads.clear();
+  restRound = null;
+  live.supplyHeight = 0;
+  setSupply(s.supply, top.height);
+  live.txs = txs;
+  applyBlocks([...blocks, ...newer], newerTxs, false);
+  gatewayListeners.snapshot(s, top);
+}
+
+function applyEvents(list: GwEvent[]) {
+  const of = (kind: GwEvent["kind"]) => list.filter((e) => e.kind === kind).map((e) => e.data);
+  for (const r of of("round") as GwRound[]) adoptRound(chain.genesis, r);
+  const data = of("block") as GwBlock[];
+  if (data.length) {
+    const blocks = data.map(mapGwBlock);
+    const last = blocks[blocks.length - 1];
+    const ms = last.timestamp.unix * 1000;
+    // blocks that come in live say when they appeared (see noteArrival)
+    if (live.leader && blocks.length === 1 && streaming() && usable()) noteArrival(ms);
+    applyBlocks(blocks, data.flatMap((d, i) => mapGwTxs(d, blocks[i])));
+    setSupply(data[data.length - 1].supply, last.height);
+    gatewayListeners.blocks(blocks);
+  }
+  syncRound().catch(() => {}); // a round's order may have come without a new block
+  for (const rows of of("votes")) gatewayListeners.votes(rows);
+  for (const d of of("fix") as GwBlock[]) applyFix(d);
+}
+
+/** The exact version of a block shown with an estimated round or time. */
+function applyFix(d: GwBlock) {
+  const b = mapGwBlock(d);
+  if (live.blocks.some((x) => x.height === b.height)) {
+    live.blocks = live.blocks.map((x) => (x.height === b.height ? b : x));
+    live.txs = live.txs.map((t) => (t.height === b.height ? (mapGwTxs(d, b).find((x) => x.id === t.id) ?? t) : t));
+  }
+  if (live.tip?.height === b.height) live.tip = b;
+  if (live.head?.height === b.height) live.head = { ...live.head, ms: b.timestamp.unix * 1000, proposer: b.generator.address, hash: b.id };
+  if (restRound && b.height >= restRound.startHeight) {
+    restRound = null;
+    syncRound().catch(() => {});
+  }
+  gatewayListeners.fix(b);
+}
+
 // ---------- initial load / resync ----------
 async function resync(priority: "interactive" | "live" = "interactive") {
   if (chain.genesis) void checkRounds(); // back after a while: the round size may have changed
@@ -372,6 +473,11 @@ const leaderKey = () => `${STORE}:leader`;
 let channel: BroadcastChannel | null = null;
 
 function electLeader() {
+  elect();
+  lead(live.leader);
+}
+
+function elect() {
   if (!channel) {
     live.leader = !document.hidden;
     return;
@@ -464,7 +570,7 @@ let running = false;
 
 async function loop() {
   for (;;) {
-    if (!live.leader || !live.tip) {
+    if (!live.leader || !live.tip || usable()) {
       await sleep(1000);
       continue;
     }
@@ -483,11 +589,11 @@ async function loop() {
     const behind = restBehind();
     const at = nextPollAt(nowMs());
     let wait = at - nowMs();
-    while (wait > 0 && live.leader && live.tip?.height === tipHeight && restBehind() === behind) {
+    while (wait > 0 && live.leader && !usable() && live.tip?.height === tipHeight && restBehind() === behind) {
       await nap(Math.min(wait, 2000)); // wake at least every 2 s to notice a lost leadership or a new tip
       wait = at - nowMs();
     }
-    if (!live.leader || live.tip?.height !== tipHeight) continue;
+    if (!live.leader || usable() || live.tip?.height !== tipHeight) continue;
     if (rpcOk && !restBehind()) continue; // woken for nothing, or RPC came back
     if (wait > 0) continue; // the REST lag state changed: plan again
     try {
@@ -540,18 +646,18 @@ let rpcFailures = 0;
 
 async function headLoop() {
   for (;;) {
-    if (!live.leader || !live.tip) {
+    if (!live.leader || !live.tip || usable()) {
       await sleep(1000);
       continue;
     }
     const head = live.head ?? { height: live.tip.height, ms: live.tip.timestamp.unix * 1000 };
     const at = nextAt(schedule(head.ms, chain.blocktime * 1000, HEAD_OFFSETS, 1500), lastHeadPoll, nowMs());
     let wait = at - nowMs();
-    while (wait > 0 && live.leader && (live.head?.height ?? 0) <= head.height) {
+    while (wait > 0 && live.leader && !usable() && (live.head?.height ?? 0) <= head.height) {
       await sleep(Math.min(wait, 2000));
       wait = at - nowMs();
     }
-    if (!live.leader || (live.head?.height ?? 0) > head.height) continue; // another tab told us
+    if (!live.leader || usable() || (live.head?.height ?? 0) > head.height) continue; // another tab told us
     const sent = Date.now();
     lastHeadPoll = nowMs();
     try {
@@ -590,7 +696,17 @@ export async function startLive() {
   running = true;
   setInterval(() => {
     live.now = nowMs();
-    if (live.status === "live" && Date.now() - live.lastSuccess > 20_000) live.status = "delayed";
+    if (live.status === "live" && Date.now() - live.lastSuccess > (usable() ? 26_000 : 20_000)) live.status = "delayed";
+    // the public API takes over (or stops): the pollers look at usable() themselves
+    const was = live.gateway;
+    live.gateway = usable();
+    if (was && !live.gateway && live.tip && !document.hidden) {
+      rpcOk = false;
+      if (!chain.whole) initChain("background").catch(() => {});
+      syncRound().catch(() => {});
+      if (live.round) recordRawOrder(live.round.number);
+      gatewayListeners.lost();
+    }
   }, 500);
 
   if (typeof BroadcastChannel !== "undefined") {
@@ -598,6 +714,7 @@ export async function startLive() {
     channel.onmessage = (ev) => {
       const m = ev.data;
       if (live.leader) return;
+      if (m?.type === "gateway") return takeEvent(m.event as GwEvent);
       if (m?.type === "head") {
         if (typeof m.clockOffset === "number") live.clockOffset = m.clockOffset;
         noteHead(m.heads as Head[]);
@@ -623,12 +740,22 @@ export async function startLive() {
 
   // followers stay fresh even if the leader's messages are missed
   setInterval(() => {
-    if (!live.leader && !document.hidden && live.tip && nowMs() - live.tip.timestamp.unix * 1000 > 6 * chain.blocktime * 1000) {
+    if (!live.leader && !document.hidden && live.tip && !usable() && nowMs() - live.tip.timestamp.unix * 1000 > 6 * chain.blocktime * 1000) {
       poll(false).catch(() => {});
     }
   }, 8000);
 
-  for (let attempt = 0; ; attempt++) {
+  const fromGateway = await startGateway({
+    snapshot: applySnapshot,
+    events: applyEvents,
+    share: (event) => channel?.postMessage({ type: "gateway", event }),
+    now: nowMs,
+  });
+  if (fromGateway) live.gateway = true; // so that a stream refused right away counts as lost
+  gatewayTried(fromGateway);
+
+  // (a gateway that answers meanwhile ends this too)
+  for (let attempt = 0; !live.tip; attempt++) {
     try {
       await resync();
       break;
