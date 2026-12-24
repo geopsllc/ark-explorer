@@ -26,7 +26,7 @@
  */
 import { indexer } from "./api";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
-import { cachedRound, chain, lastCheckRoundOf, refreshElection, roundFirstSlot, roundOfSlot, slotOf, type RoundOrder, type SeatChange } from "./chain";
+import { cachedRound, chain, lastCheckRoundOf, refreshElection, roundFirstSlot, roundOfSlot, slotOf, swapRounds, type ElectionCheck, type RoundOrder, type SeatChange } from "./chain";
 import { healthFromStreak, slotStatus } from "./roundview";
 import { firstLoad, live, nowMs, onGap, onNewBlocks, onRoundConfirmed } from "./live.svelte";
 import { startUsernames, usernameOf } from "./usernames.svelte";
@@ -430,16 +430,25 @@ function applySeats(force = false) {
  * round it comes with the election rules, read every round anyway; a page opened later in between
  * reads that round once from the indexer.
  */
-let recorded: SeatChange | null = null;
+let recorded: (SeatChange & { check: number }) | null = null;
+let recordedRead = false;
 async function followElection(r: RoundOrder, tries = 0) {
   try {
     const e = await refreshElection();
     const check = lastCheckRoundOf(r.round);
     if (check > 0 && dir.checked !== check) {
-      const row = e.checked && Number(e.round) === check ? e : (await indexer("/finality/rounds", { min_round: check, max_round: check, limit: 1 }, "background")).rounds?.[0];
-      // no new swap is recorded while one waits to be applied: that one stays
-      recorded = row?.change ?? (swapDue() ? recorded : null);
+      // no new swap is recorded while one waits for finality: that one stays, and when finality is that
+      // late the checks before this one are read too (a page just opened always reads one back)
+      const back = Math.max(recordedRead ? 0 : 1, Math.ceil(swapRounds() / chain.electionCheckRounds - 1));
+      const older = Math.max(1, check - back * chain.electionCheckRounds);
+      let rows: ElectionCheck[] = e.checked && Number(e.round) === check ? [e] : [];
+      if (!rows.length || (!rows[0].change && !swapDue() && older < check))
+        rows = (await indexer("/finality/rounds", { min_round: older, max_round: check, limit: Math.min(100, check - older + 1) }, "background")).rounds ?? [];
+      const last = rows.filter((x) => x.change).sort((a, b) => Number(b.round) - Number(a.round))[0];
+      if (last) recorded = { ...last.change!, check: Number(last.round) };
+      else if (!swapDue()) recorded = null;
       dir.checked = check;
+      recordedRead = true;
     }
     markSwap();
     dir.version++;
@@ -454,7 +463,8 @@ function markSwap() {
   const due = swapDue() ? recorded : null;
   for (const d of dir.list) {
     const role = due?.entering === d.address ? "entering" : due?.leaving === d.address ? "leaving" : undefined;
-    if (d.pending?.role !== role || (role && d.pending?.height !== Number(due!.election_height))) d.pending = role && { role, height: Number(due!.election_height) };
+    if (d.pending?.role !== role || (role && (d.pending?.height !== Number(due!.election_height) || d.pending.check !== due!.check)))
+      d.pending = role && { role, height: Number(due!.election_height), check: due!.check };
   }
 }
 

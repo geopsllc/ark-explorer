@@ -1,7 +1,7 @@
 <script lang="ts">
   import Sym from "../components/Sym.svelte";
   import { SYMBOL } from "../lib/site";
-  import { chain, lastCheckRoundOf, nextCheckRound, roundFirstSlot, slotMs, SWAP_APPLY_ROUNDS } from "../lib/chain";
+  import { chain, lastCheckRoundOf, nextCheckRound, roundFirstSlot, slotMs, swapRound, swapRounds } from "../lib/chain";
   import { currentSlot, live, slotStartMs as turnStartMs } from "../lib/live.svelte";
   import { dir, forgingHealth, missed, missedCount } from "../lib/delegates.svelte";
   import { ago, agoShort, arkCompact, countdown, formatInt } from "../lib/format";
@@ -108,25 +108,29 @@
   /**
    * The seating queue: waiting validators that out-rank a seated one, best first, each paired with
    * the seated one it would replace (the k-th best waiting against the k-th worst seated). One seat
-   * changes per election check, so the k-th in line is picked by the k-th check from now and takes its
-   * seat two rounds after it (a swap a check already recorded comes first).
+   * changes per election check, and no check picks while a recorded swap waits for finality. A swap
+   * takes its seat at the first round start after its check is final (normally two rounds).
    */
   const queue = $derived.by(() => {
     const r = live.round?.number ?? 0;
-    if (!r || !checkRound) return new Map<string, { ms: number; round: number; recorded: boolean }>();
+    if (!r || !checkRound) return new Map<string, { ms: number; round: number; check: number; recorded: boolean }>();
     const seated = active.filter((d) => d.voteRank && d.pending?.role !== "leaving").map((d) => d.voteRank!).sort((a, b) => b - a);
     const waiting = standby.filter((d) => d.voteRank && !d.isResigned && d.pending?.role !== "entering").sort((a, b) => a.voteRank! - b.voteRank!);
-    const out = new Map<string, { ms: number; round: number; recorded: boolean }>();
+    const out = new Map<string, { ms: number; round: number; check: number; recorded: boolean }>();
     const at = (round: number) => slotMs(roundFirstSlot(round));
+    const every = chain.electionCheckRounds;
+    const wait = swapRounds();
+    let check = checkRound;
     for (const d of standby.filter((d) => d.pending?.role === "entering")) {
-      const lastCheck = lastCheckRoundOf(r);
-      const apply = Math.max(live.round?.confirmed ? r + 1 : r, lastCheck + SWAP_APPLY_ROUNDS);
-      out.set(d.address, { ms: at(apply), round: apply, recorded: true });
+      const from = d.pending!.check ?? lastCheckRoundOf(r);
+      const apply = swapRound(from, d.pending!.height, live.round?.confirmed ? r + 1 : r);
+      out.set(d.address, { ms: at(apply), round: apply, check: from, recorded: true });
+      while (check < apply) check += every; // it applies before that round's own check
     }
     waiting.forEach((d, i) => {
       if (i < seated.length && d.voteRank! < seated[i]) {
-        const round = checkRound + i * chain.electionCheckRounds + SWAP_APPLY_ROUNDS;
-        out.set(d.address, { ms: at(round), round, recorded: false });
+        const picked = check + i * every * Math.ceil(wait / every);
+        out.set(d.address, { ms: at(picked + wait), round: picked + wait, check: picked, recorded: false });
       }
     });
     return out;
@@ -258,8 +262,8 @@
                       class:green={q.recorded}
                       class:accent={!q.recorded}
                       title={q.recorded
-                        ? `Takes a seat at round ${formatInt(q.round)}: recorded by the election check at block #${formatInt(d.pending?.height ?? 0)}`
-                        : `Seat expected at round ${formatInt(q.round)}, if the check of round ${formatInt(q.round - SWAP_APPLY_ROUNDS)} still ranks it in`}
+                        ? `Recorded: takes its seat once block #${formatInt(d.pending?.height ?? 0)} is final, expected at round ${formatInt(q.round)}`
+                        : `Seat expected at round ${formatInt(q.round)}, if the check of round ${formatInt(q.check)} still ranks it in`}
                       >{countdown(q.ms - live.now)}</span
                     >
                   {:else if !st}

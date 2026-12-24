@@ -85,7 +85,7 @@ export interface Delegate {
   /** place by vote weight among all validators (the ranking the election checks use) */
   voteRank?: number;
   /** a seat swap recorded by an election check and not applied yet */
-  pending?: { role: "entering" | "leaving"; height: number };
+  pending?: { role: "entering" | "leaving"; height: number; check: number };
   isResigned: boolean;
   status: string;
   blocks: { produced: number; last?: { id: string; height: number; timestamp: Timestamp } };
