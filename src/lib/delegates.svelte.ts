@@ -21,6 +21,9 @@
  *   or /finality/rounds once when the page was opened after it). Vote ranks are taken at each round's start: when the round before had any
  *   transaction (votes, transfers and registrations all move them) the snapshot is read again.
  *
+ * - Registrations and resignations show with their block: they are applied from the transaction
+ *   itself (no request), and the next round's snapshot replaces the row.
+ *
  * Validators are keyed by address: blocks and missed slots name the producer's address, votes name
  * the validator's name. `Delegate.publicKey` holds the address too (see ice.ts).
  */
@@ -32,9 +35,9 @@ import { firstLoad, live, nowMs, onGap, onNewBlocks, onRoundConfirmed } from "./
 import { startUsernames, usernameOf } from "./usernames.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
-import { mapSnapshotValidator, mapSummary } from "./ice";
-import type { Delegate } from "./types";
-import { changesSince, lostTrack, noteBlocks, votesMissing } from "./votebook";
+import { mapSnapshotValidator, mapSummary, mapTx } from "./ice";
+import type { Delegate, Transaction } from "./types";
+import { changesSince, lostTrack, noteBlocks, roundTxs, votesMissing } from "./votebook";
 
 const DIRECTORY_TTL = 30 * 60_000;
 
@@ -147,12 +150,14 @@ async function loadAll(priority: "interactive" | "background") {
   const changes = dir.complete && at ? await Promise.race([changesNow().catch(() => null), new Promise<null>((r) => setTimeout(r, 8000, null))]) : null;
   // the snapshot's ranks are the latest round's; drop rows no longer in it (last blocks are kept)
   merge(rows, true);
+  applyValidatorTxs(); // those after the block it was read at
   fillLastBlocks();
   dir.loaded = true;
   dir.complete = true;
   applySeats(true);
   if (changes && at === baseFirst) applyChanges(changes);
   void followVotes();
+  void readResignations();
   persist();
   if (behind) retryBehind();
   else behindTries = 0;
@@ -195,6 +200,55 @@ function reloadNow() {
       retryBehind();
     })
     .finally(() => (reloading = false));
+}
+
+/** Registrations and resignations of the round, oldest first, until a snapshot has them. */
+let validatorTxs: Transaction[] = [];
+/** registrations whose name had to be read */
+const nameless = new Set<string>();
+function noteValidatorTxs(txs: Transaction[]) {
+  const have = new Set(validatorTxs.map((t) => t.id));
+  const more = txs.filter((t) => (t.typeName === "VALIDATOR_REGISTER" || t.typeName === "VALIDATOR_RESIGN") && (t.height ?? 0) > snapshotHeight && !have.has(t.id));
+  if (!more.length) return;
+  validatorTxs = [...validatorTxs, ...more].sort((a, b) => (a.height ?? 0) - (b.height ?? 0) || (a.position ?? 0) - (b.position ?? 0));
+  if (dir.loaded) applyValidatorTxs();
+}
+/**
+ * Resignations between the list on screen and the first live block. They pay no fee, so the round's
+ * read (votebook.ts) has none. One request, only if there were transactions in between.
+ */
+async function readResignations() {
+  if (!live.blocks.some((b) => b.height > snapshotHeight && b.transactions > 0)) return;
+  const r = await indexer("/search/transactions", { type: "VALIDATOR_RESIGN", min_block: snapshotHeight + 1, limit: 100 }, "background").catch(() => null);
+  noteValidatorTxs(((r?.transactions ?? []) as any[]).map((e) => mapTx(e.transaction, e.block_identifier?.hash ?? "", Number(e.block_identifier?.index ?? 0))));
+}
+function applyValidatorTxs() {
+  validatorTxs = validatorTxs.filter((t) => (t.height ?? 0) > snapshotHeight);
+  if (!validatorTxs.length) return;
+  for (const t of validatorTxs) {
+    const d = delegateByPk(t.sender);
+    if (t.typeName === "VALIDATOR_RESIGN") {
+      if (!d) continue;
+      // "revoke" takes a temporary resignation back
+      d.isResigned = t.body?.kind !== "revoke";
+      d.status = d.isResigned ? `resigned_${t.body?.kind ?? "temporary"}` : "active";
+    } else if (!d) {
+      // an account that already had a name registers with an empty one
+      const name = String(t.body?.name || usernameOf(t.sender) || "");
+      if (!name) {
+        if (!nameless.has(t.id)) nameless.add(t.id), setTimeout(reloadNow, 3000);
+        continue;
+      }
+      dir.list.push(mapSnapshotValidator({ name, address: t.sender, status: "active", registration_height: t.height }));
+      // votes for it count from its registration on
+      if (baseFirst && !base.has(name.toLowerCase())) base.set(name.toLowerCase(), { votes: "0", voters: 0 });
+      index();
+    }
+  }
+  rankByVotes();
+  dir.list = sortList([...dir.list]);
+  index();
+  persist();
 }
 
 /** Each validator's newest block among the live window. */
@@ -252,7 +306,10 @@ export function startDirectory() {
   // the blocks first: they and the snapshot share the indexer's one heavy-read lane
   void firstLoad.then(async () => {
     if (!fresh) await reload(cached ? "background" : "interactive");
-    else void followVotes();
+    else {
+      void followVotes();
+      void readResignations();
+    }
   });
   // back after a long time away: transactions were skipped, so the seats, totals and votes are read again
   onGap(() => {
@@ -269,6 +326,7 @@ export function startDirectory() {
   let lookedUp = false;
   onNewBlocks((blocks, txs) => {
     if (blocks.some((b) => b.height > snapshotHeight && b.transactions > 0)) stale = true;
+    noteValidatorTxs(txs);
     if (noteBlocks(blocks, txs)) void followVotes();
     for (const b of blocks) {
       const d = byPk.get(b.generator.address.toLowerCase());
@@ -323,6 +381,7 @@ async function followVotes() {
       if (!baseFirst) return;
       const first = baseFirst;
       const changes = await changesNow();
+      noteValidatorTxs(roundTxs()); // those from before the page was opened
       if (first === baseFirst) applyChanges(changes);
       else followAgain = true;
     } while (followAgain);

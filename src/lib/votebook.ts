@@ -90,6 +90,9 @@ async function readRound(first: number) {
   }
 }
 
+/** The round's transactions known so far. */
+export const roundTxs = () => [...rows.values()];
+
 /** A vote is not counted yet: its lookup failed or has to wait. Ask again shortly. */
 export let votesMissing = false;
 
