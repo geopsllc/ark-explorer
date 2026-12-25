@@ -230,8 +230,30 @@ gatewayListeners.votes = (changed) => {
   merge(rows);
 };
 
-/** The stream does not say names: read one when a validator is new or changed it (rare). */
+gatewayListeners.validators = (list) => {
+  const rows: Delegate[] = [];
+  for (const v of list) {
+    const row = mapGatewayValidator(v, live.supply);
+    named.set(row.address, Date.now());
+    const old = delegateByAddress(row.address);
+    // totals and votes of a known one are kept up to date by the other events
+    rows.push(old ? { ...($state.snapshot(old) as Delegate), username: row.username } : row);
+  }
+  merge(rows);
+  persist();
+};
+
+/** when the gateway last said a validator's name */
+const named = new Map<string, number>();
+const NAME_WAIT_MS = 10_000;
+/**
+ * A validator is new or changed its name (rare): the gateway sends the name a few seconds later
+ * (since v0.1.2). If it does not, it is read from the public API.
+ */
 async function readName(address: string) {
+  const asked = Date.now();
+  await new Promise((r) => setTimeout(r, NAME_WAIT_MS));
+  if ((named.get(address) ?? 0) >= asked) return;
   try {
     const { username } = mapValidator((await get(`/validators/${address}`, "background")).data);
     const d = delegateByAddress(address);

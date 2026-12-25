@@ -91,6 +91,8 @@ export const gatewayListeners = {
   snapshot: (_s: GwSnapshot, _tip: Block) => {},
   /** validators whose votes, voters or rank changed */
   votes: (_rows: any[]) => {},
+  /** new or renamed validators, as in the snapshot */
+  validators: (_rows: any[]) => {},
   /** every streamed block, also one the public API had already shown */
   blocks: (_list: Block[]) => {},
   /** a block sent before with an estimated round or time */
@@ -425,7 +427,7 @@ function applyEvents(list: GwEvent[]) {
     gatewayListeners.blocks(blocks);
   }
   syncRound().catch(() => {}); // a round's order may have come without a new block
-  for (const rows of of("votes")) gatewayListeners.votes(rows);
+  for (const e of list) if (e.kind === "votes" || e.kind === "validators") gatewayListeners[e.kind](e.data);
   for (const d of of("fix") as GwBlock[]) applyFix(d);
 }
 

@@ -44,7 +44,7 @@ export interface GwSnapshot {
 }
 export interface GwEvent {
   id: string;
-  kind: "block" | "fix" | "round" | "votes";
+  kind: "block" | "fix" | "round" | "votes" | "validators";
   data: any;
 }
 interface Handlers {
@@ -55,7 +55,7 @@ interface Handlers {
   now: () => number;
 }
 
-const KINDS = ["block", "fix", "round", "votes"] as const;
+const KINDS = ["block", "fix", "round", "votes", "validators"] as const;
 /** The gateway's own rule: go to the public API when its newest block is older than this. */
 const STALE_MS = 24_000;
 const SNAPSHOT_TIMEOUT_MS = 3_000;
