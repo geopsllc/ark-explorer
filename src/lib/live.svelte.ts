@@ -14,10 +14,10 @@
  *   order is drawn ahead from the current seats; when its first block arrives the relay's
  *   /round/validators confirms it (one request per round, ~7 minutes).
  *
- * On start: /search/blocks (the latest 100 blocks), /round/validators and the supply (/asset/list):
+ * On start: the stream, /search/blocks (the latest 100 blocks), /round/validators and the supply (/asset/list):
  * three requests, plus /network/configuration once a day (reward tiers). After a gap the stream
  * resumes from its last event id by itself; a stream reset or a hole in the heights reads the
- * missing blocks with one /search/blocks request.
+ * missing blocks with one /search/blocks request (a few: /block for each).
  *
  * Every visible tab holds its own stream (the indexer allows 8 per client); a hidden tab closes it
  * after a minute and catches up when it is shown again.
@@ -353,12 +353,30 @@ async function withTransactions(blocks: Block[], priority: "interactive" | "live
 // Events are applied in order, one at a time (a block with transactions waits for its /block read).
 // A task that takes too long is let go after TASK_LIMIT_MS, so one slow read can never hold every
 // later block back (its result still lands if it comes: applying a block twice is a no-op).
-let queue: Promise<unknown> = Promise.resolve();
+// The first load goes first: events of a stream opened alongside it wait here.
+let queue: Promise<unknown> = firstLoad;
 const TASK_LIMIT_MS = 30_000;
 const enqueue = (fn: () => Promise<void>) =>
   (queue = queue
     .then(() => Promise.race([fn(), new Promise((_, no) => setTimeout(() => no(new Error("block task timed out")), TASK_LIMIT_MS))]))
     .catch((e) => console.warn(e)));
+
+/** reverts waiting in the queue: until they are done the tip may be a block that is gone */
+let reverting = 0;
+/**
+ * The block right after the tip, when nothing has to be read for it: shown at once, past the queue
+ * (a slow read there must not hold it back; what waits there skips blocks already shown).
+ */
+function applyNow(d: any): boolean {
+  if (!live.tip || reverting || Number(d.block_identifier?.index) !== live.tip.height + 1) return false;
+  if (chain.nextMilestone && live.tip.height + 1 >= chain.nextMilestone) return false;
+  const b = eventBlock(d);
+  if (b.transactions || !b.generator.address) return false;
+  live.status = "live";
+  live.error = "";
+  applyBlocks([b], []);
+  return true;
+}
 
 async function onApplied(d: any) {
   const h = Number(d.block_identifier?.index);
@@ -401,8 +419,29 @@ function onReverted(d: any) {
   showRound(slotOf(nowMs()));
 }
 
-/** Read the blocks after the tip up to `to` (or the latest), in pages of 100. */
+/**
+ * Read the blocks after the tip up to `to` (or the latest): a few one by one (light reads), more in
+ * pages of 100 (a heavy search, which can wait seconds for the first load's other heavy reads).
+ */
 async function catchUp(to?: number, priority: "interactive" | "background" = "background") {
+  if (!live.tip) return;
+  const few = to !== undefined ? to - live.tip.height : slotOf(nowMs()) - live.tip.slot;
+  if (few <= FEW_BLOCKS) {
+    for (let i = 0; i < few && live.tip && (to === undefined || live.tip.height < to); i++) {
+      const next: number = live.tip.height + 1;
+      let r: any;
+      try {
+        r = await indexerOnce("/block", { block_identifier: { index: next } }, "interactive");
+      } catch (e: any) {
+        if (to === undefined && (e?.code === "indexer_behind" || e?.status === 404)) return; // that was the newest
+        break; // the search below retries
+      }
+      if (!r?.block) break;
+      const full = mapBlock(r.block);
+      if (live.tip?.height === next - 1) applyBlocks([full.block], full.txs);
+    }
+    if (to === undefined ? slotOf(nowMs() - 3000) <= (live.tip?.slot ?? 0) : (live.tip?.height ?? 0) >= to) return;
+  }
   for (let i = 0; i < 20 && live.tip; i++) {
     const from = live.tip.height + 1;
     if (to !== undefined && from > to) return;
@@ -481,20 +520,31 @@ function resume() {
 }
 
 /**
- * Stream watchdog and fallback.
- * - Stream up: it can still fall silent while the browser holds it open (no error, so no
- *   reconnect). When a slot has passed its grace without its block, the indexer is asked directly
- *   (one read); newer blocks there mean the stream is silent: they are applied and the stream reopened.
- * - Stream down (refused, e.g. 503 "unavailable", or reconnecting): blocks are read every slot
- *   instead, from 1.5 s after its start (they reach the indexer 1-3.5 s after it) every 1.5 s until
- *   the block is in, so the round view stays live until the stream is back.
+ * Stream watchdog and fallback: reads the block after the tip (one light read) when it is late.
+ * - Stream proven (this connection sent PROVEN events): late when the slot after its own has ended
+ *   and its grace has passed (the moment it turns "missed"). It can still fall silent while the
+ *   browser holds it open, without an error.
+ * - Stream new: late 3 s after its slot started (events come 1.3-3.3 s after it), so a stream that
+ *   is silent from the start costs no time, and one that works costs no reads.
+ * - Stream down (refused, e.g. 503 "unavailable", or reconnecting): read from 1.5 s after the slot
+ *   started, every 1.5 s until the block is in, so the round view stays live until it is back.
+ * A block read this way that the stream does not send within SILENT_MS either: it is reopened.
  * A real miss or stall is read less often the longer it lasts.
  */
+const PROVEN = 2;
+const SILENT_MS = 2000;
+/** block events this connection sent, and the newest height among them */
+let sent = 0;
+let sentHeight = 0;
+/** when this connection was asked for */
+let streamAt = 0;
 let probing = false;
 let lastProbe = 0;
 let emptyProbes = 0;
 /** the stream delivered its "open" and has had no error since */
 let streamOpen = false;
+/** its last word was an error (the browser may be reconnecting) */
+let streamFailed = false;
 let streamFailures = 0;
 const streamUp = () => !!es && es.readyState === EventSource.OPEN && streamOpen;
 
@@ -502,7 +552,7 @@ const streamUp = () => !!es && es.readyState === EventSource.OPEN && streamOpen;
  * Ask the indexer for the block after the tip: one light read (/block by height, not a heavy
  * search), answered at once with "indexer_behind" while it does not exist yet; never retried.
  */
-async function probe(up: boolean) {
+async function probe() {
   if (!live.tip) return;
   probing = true;
   lastProbe = Date.now();
@@ -518,20 +568,22 @@ async function probe(up: boolean) {
     if (!r?.block) return;
     emptyProbes = 0;
     lastProbe = 0; // one block per read: ask for the next one straight away
-    if (up && live.tip && live.tip.height === tip) {
-      console.warn("The block stream fell silent (the indexer has a newer block); reconnecting");
+    const full = mapBlock(r.block);
+    const stream = es;
+    setTimeout(() => {
+      // (before its first event a silent connection looks like one still connecting)
+      if (!stream || es !== stream || streamFailed || sentHeight >= full.block.height) return;
+      if (streamAt > full.block.timestamp.unix * 1000 - live.clockOffset) return; // opened after the block's slot began
+      console.warn(`The block stream did not send block ${full.block.height}; reconnecting`);
       closeStream();
       openStream();
-    }
-    const full = mapBlock(r.block);
-    void enqueue(async () => {
-      if (!live.tip || full.block.height !== live.tip.height + 1) return;
+    }, SILENT_MS);
+    // shown at once: reads waiting in the queue must not hold it back
+    if (!reverting && live.tip?.height === tip) {
       applyBlocks([full.block], full.txs);
-      if (!streamUp()) {
-        live.status = "live";
-        live.error = "";
-      }
-    });
+      live.status = "live";
+      live.error = "";
+    }
     // far behind (a catch-up failed): the rest in one read, not block by block
     if (slotOf(nowMs()) - full.block.slot > 3) resume();
   } finally {
@@ -540,16 +592,16 @@ async function probe(up: boolean) {
 }
 function watchdog() {
   if (!live.tip || probing || live.catchingUp || document.hidden) return;
-  const up = streamUp();
-  // up: the slot after the tip has ended and its grace has passed (the moment it turns "missed");
-  // down: a slot after the tip started 1.5 s ago, so its block can be on the indexer
-  const due = up ? slotOf(live.now - 3000) >= live.tip.slot + 2 : slotOf(live.now - 1500) > live.tip.slot;
+  const connected = !!es && es.readyState !== EventSource.CLOSED && !streamFailed;
+  // (a block it sent that is not shown yet is being read: no need to ask for it soon)
+  const up = streamUp() && (sent >= PROVEN || sentHeight > live.tip.height);
+  const due = up ? slotOf(live.now - 3000) >= live.tip.slot + 2 : slotOf(live.now - (connected ? 3000 : 1500)) > live.tip.slot;
   if (!due) {
     emptyProbes = 0;
     return;
   }
-  const gap = up ? (emptyProbes >= 3 ? 30_000 : 8_000) : emptyProbes < 10 ? 1_500 : emptyProbes < 20 ? 8_000 : 30_000;
-  if (Date.now() - lastProbe >= gap) void probe(up);
+  const gap = up ? (emptyProbes >= 3 ? 30_000 : 8_000) : emptyProbes < 10 ? (connected && emptyProbes < 3 ? 1_000 : 1_500) : emptyProbes < 20 ? 8_000 : 30_000;
+  if (Date.now() - lastProbe >= gap) void probe();
 }
 
 // ---------- the event stream ----------
@@ -571,11 +623,16 @@ let hiddenSince = 0;
 function openStream() {
   if (es) return;
   if (Date.now() < devDownUntil) return void setTimeout(openStream, devDownUntil - Date.now());
+  sent = sentHeight = 0;
+  streamAt = Date.now();
+  streamFailed = false;
   es = new EventSource(`${INDEXER_API}/events`);
   es.addEventListener("open", () => {
     streamOpen = true;
+    streamFailed = false;
     openedAt = Date.now();
     streamFailures = 0;
+    if (!live.tip) return; // opened before the first load is done
     live.status = "live";
     live.error = "";
     live.lastSuccess = Date.now();
@@ -592,14 +649,21 @@ function openStream() {
     // a reconnect replays missed events in a burst: only one that came by itself times an arrival
     if (at - lastEventAt > 3000 && at - openedAt > 3000 && Number(d.block_identifier?.index) > (live.tip?.height ?? 0)) noteArrival(Number(d.timestamp), at);
     lastEventAt = at;
-    void enqueue(() => onApplied(d));
+    sent++;
+    sentHeight = Math.max(sentHeight, Number(d.block_identifier?.index));
+    if (!applyNow(d)) void enqueue(() => onApplied(d));
   });
   es.addEventListener("block.reverted", (ev) => {
     lastEventAt = Date.now();
     const d = JSON.parse((ev as MessageEvent).data);
+    reverting++;
     void enqueue(async () => {
-      onReverted(d);
-      if (!live.tip) await resync(); // everything on screen was replaced
+      try {
+        onReverted(d);
+        if (!live.tip) await resync(); // everything on screen was replaced
+      } finally {
+        reverting--;
+      }
     });
   });
   es.addEventListener("reset", () => {
@@ -608,6 +672,8 @@ function openStream() {
   });
   es.addEventListener("error", () => {
     streamOpen = false;
+    streamFailed = true;
+    sent = 0;
     // blocks still arrive (read every slot): only say "delayed" when they do not
     if (!live.head || nowMs() - live.head.ms > 12_000) {
       live.status = "delayed";
@@ -664,6 +730,8 @@ export async function startLive() {
     }
   });
 
+  // opened alongside the first reads: the server answers only with its next event
+  openStream();
   for (let attempt = 0; ; attempt++) {
     try {
       await resync(true);
@@ -676,8 +744,6 @@ export async function startLive() {
       await sleep(Math.min(15_000, 2000 * (attempt + 1)));
     }
   }
-  openStream();
-  void lastEventAt;
 }
 
 // ---------- slots (Forging View) ----------
