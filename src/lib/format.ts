@@ -76,7 +76,7 @@ export function utf8Length(s: string): number {
 
 /** Milliseconds -> "12s" / "3m 05s". */
 export function countdown(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
+  const s = Math.max(0, Math.ceil(ms / 1000)); // 0 only once the time has come
   if (s < 60) return `${s}s`;
   return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
 }

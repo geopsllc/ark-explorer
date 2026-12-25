@@ -76,6 +76,24 @@ export function guessOrder(round: number, seen: Map<number, string>): string[] |
   return order;
 }
 
+function remember(round: number, order: string[]) {
+  known.set(round, order);
+  const storeKey = `${STORE}:orders`;
+  const all = load<Record<string, string[]>>(storeKey) ?? {};
+  all[round] = order;
+  const keys = Object.keys(all).map(Number).sort((a, b) => b - a);
+  for (const k of keys.slice(120)) delete all[k];
+  save(storeKey, all);
+}
+
+/** Take over a round's order from the indexer (already in turn order). It also replaces one from before a fork. */
+export function adoptOrder(round: number, order: string[]) {
+  if (order.length !== chain.activeDelegates) return;
+  orderCache.set(round, Promise.resolve(order));
+  if (knownOrder(round)?.join() !== order.join()) remember(round, order);
+}
+export const hasOrder = (round: number) => orderCache.has(round) || !!knownOrder(round);
+
 /**
  * Forging order of `round`: index i forges the slots where slot % activeDelegates === i.
  * Immutable once the round exists, so it is cached (memory + localStorage for the last 120 rounds).
@@ -103,12 +121,7 @@ export function roundOrder(round: number, priority: Priority = "interactive"): P
     lists.set(round, sorted);
     if (lists.size > 8) lists.delete(lists.keys().next().value!); // oldest fetched first
     const order = shuffle(sorted, round);
-    known.set(round, order);
-    const all = load<Record<string, string[]>>(storeKey) ?? {};
-    all[round] = order;
-    const keys = Object.keys(all).map(Number).sort((a, b) => b - a);
-    for (const k of keys.slice(120)) delete all[k];
-    save(storeKey, all);
+    remember(round, order);
     return order;
   });
   p.catch(() => orderCache.delete(round));

@@ -4,28 +4,14 @@
   import Amount from "../components/Amount.svelte";
   import Copy from "../components/Copy.svelte";
   import TxTable from "../components/TxTable.svelte";
-  import { ApiError, get } from "../lib/api";
+  import { blockWithTxs } from "../lib/blocks";
   import { live } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { formatDate, formatInt, ago } from "../lib/format";
-  import { inBlock } from "../lib/txinfo";
-  import type { Block, Transaction } from "../lib/types";
 
   let { id }: { id: string } = $props();
 
-  const l = loader(async (signal) => {
-    const block = (await get(`/blocks/${id}`, "interactive", signal)).data as Block;
-    let txs: Transaction[] = [];
-    if (block.transactions) {
-      for (let page = 1; page <= 3 && txs.length < block.transactions; page++) {
-        const body = await get(`/blocks/${block.id}/transactions?page=${page}&limit=100`, "interactive", signal);
-        txs.push(...(body.data as Transaction[]));
-        if (body.data.length < 100) break;
-      }
-      inBlock(txs, block);
-    }
-    return { block, txs };
-  });
+  const l = loader((signal) => blockWithTxs(id, signal));
   l.run();
   onDestroy(() => l.destroy());
 

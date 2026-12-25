@@ -16,6 +16,8 @@ export interface Block {
   confirmations: number;
   transactions: number;
   timestamp: Timestamp;
+  /** public keys of those who missed a turn right before it (streamed blocks only) */
+  missed?: string[];
 }
 
 export interface Transaction {

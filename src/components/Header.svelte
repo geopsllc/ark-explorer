@@ -173,7 +173,7 @@
       {/if}
     </form>
     <div class="right-side">
-      <span class="pill {statusClass}" title={live.error || (live.leader ? "This tab polls the API" : "Another tab polls the API and shares updates")}>
+      <span class="pill {statusClass}" title={live.error || (live.gateway ? "Live from the indexer" : live.leader ? "This tab polls the API" : "Another tab polls the API and shares updates")}>
         <span class="dot" class:pulse={live.status === "live"}></span>
         {statusText[live.status]}
         {#if live.tip}<a class="height" href="#/block/{live.tip.height}">#{formatInt(live.tip.height)}</a>{/if}

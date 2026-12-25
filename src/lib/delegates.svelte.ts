@@ -1,6 +1,10 @@
 /**
  * Delegate directory, voter counts and missed-block tracking.
  *
+ * With the Core v3 indexer (gateway.ts) the top 100, their voters and the missed turns come from the
+ * snapshot and the stream, and the full list is one request. The plan below is for when the public
+ * API has to be used; voter counts beyond the top 100 always come from it.
+ *
  * Request plan (the public API allows 200 requests/min per IP):
  * - Directory: ~14 pages of 100. Page 1 (ranks 1-100) is loaded first and refreshed when a vote
  *   lands, within 30 s of any other transaction, and at each round change; the rest load in the
@@ -23,7 +27,8 @@ import { blockAt, blocksByForgers, blocksRange } from "./blocks";
 import { MISSED_WINDOW_HOURS, STORE } from "./site";
 import { chain, guessOrder, knownOrder, roundOf, roundOrder, slotAt, slotOf } from "./chain";
 import { healthFromStreak } from "./roundview";
-import { live, nowMs, onNewBlocks } from "./live.svelte";
+import { readValidators, usable, type GwSnapshot, type GwValidator } from "./gateway";
+import { gatewayListeners, gatewayStart, live, nowMs, onNewBlocks } from "./live.svelte";
 import { load, save } from "./storage";
 import { knownWallet } from "./known.svelte";
 import { txVotes } from "./txinfo";
@@ -71,12 +76,13 @@ function index() {
   dir.version++;
 }
 
-function merge(rows: Delegate[]) {
+/** `exact`: the rows are right even where they look older (after a fork) */
+function merge(rows: Delegate[], exact = false) {
   const map = new Map(dir.list.map((d) => [d.publicKey, d]));
   for (const r of rows) {
     const old = map.get(r.publicKey);
     // keep a locally newer last block (from live blocks) over a slightly stale API row
-    if (old?.blocks.last && r.blocks.last && old.blocks.last.height > r.blocks.last.height) {
+    if (!exact && old?.blocks.last && r.blocks.last && old.blocks.last.height > r.blocks.last.height) {
       r.blocks = old.blocks;
     }
     map.set(r.publicKey, r);
@@ -88,7 +94,7 @@ function merge(rows: Delegate[]) {
 }
 
 function persist() {
-  save(dirKey(), { at: Date.now(), complete: dir.complete, list: $state.snapshot(dir.list) });
+  save(dirKey(), { at: Date.now(), listAt, complete: dir.complete, list: $state.snapshot(dir.list) });
 }
 
 /** top page reads in the order they were sent: an answer older than the one shown is dropped */
@@ -215,16 +221,102 @@ async function recountVoters(pks: string[]) {
   }
 }
 
-/** Start the directory: cached copy first (instant), then the API. */
+// ---------- validators from the indexer ----------
+const timestampOf = (ms: number) => ({ epoch: Math.round((ms - chain.epochMs) / 1000), unix: Math.round(ms / 1000), human: new Date(ms).toISOString() });
+/** Votes as a percentage of the supply (the public API's approval, which the indexer leaves out). */
+const approvalOf = (votes: string) => (live.supply ? (Number(votes) / Number(live.supply)) * 100 : 0);
+
+function mapRow(v: GwValidator): Delegate {
+  return {
+    username: v.username,
+    address: v.address,
+    publicKey: v.publicKey,
+    votes: v.votes,
+    rank: v.rank,
+    isResigned: v.resigned,
+    blocks: { produced: v.produced, last: v.last ? { id: v.last.id, height: v.last.height, timestamp: timestampOf(v.last.timestamp) } : undefined },
+    production: { approval: approvalOf(v.votes) },
+    forged: { fees: v.fees, rewards: v.rewards, total: String(BigInt(v.fees) + BigInt(v.rewards)) },
+  };
+}
+
+/** Counts that come with the rows; null ones are counted later or read when shown. */
+function takeVoters(rows: GwValidator[]) {
+  const got = rows.filter((v) => typeof v.voters === "number");
+  for (const v of got) fetched.add(v.publicKey);
+  if (got.some((v) => dir.voters[v.publicKey] !== v.voters)) dir.voters = { ...dir.voters, ...Object.fromEntries(got.map((v) => [v.publicKey, v.voters as number])) };
+}
+
+/** Validators the snapshot or an event described: the stream keeps those current, the full list may be older. */
+let followed = new Set<string>();
+/** when the full list was last read */
+let listAt = 0;
+
+gatewayListeners.snapshot = (s, newer) => {
+  topShown = topSent; // answers of the public API still on their way are older
+  const rows = s.validators.map(mapRow);
+  followed = new Set(rows.map((r) => r.publicKey));
+  const top = Math.max(...rows.map((r) => r.rank));
+  const dropped = dir.list.filter((d) => d.rank && d.rank <= top && !followed.has(d.publicKey));
+  for (const d of dropped) d.rank = 0; // out of the top 100 since: the full list says where
+  merge(rows, true);
+  takeVoters(s.validators);
+  countBlocks(newer);
+  dir.loaded = true;
+  persist();
+  save(votersKey(), { at: votersAt || Date.now(), counts: $state.snapshot(dir.voters) });
+  adoptMissed(s);
+  if (dropped.length || !dir.complete || Date.now() - listAt > DIRECTORY_TTL) void readList();
+};
+
+/** Every validator, in one request (for the standby and resigned lists, and names). */
+let listing: Promise<boolean> | null = null;
+function readList(): Promise<boolean> {
+  return (listing ??= readValidators()
+    .then((all) => {
+      if (!all?.length) return false;
+      merge(all.filter((v) => !followed.has(v.publicKey)).map(mapRow), true);
+      takeVoters(all.filter((v) => !followed.has(v.publicKey)));
+      dir.complete = true;
+      listAt = Date.now();
+      persist();
+      return true;
+    })
+    .finally(() => (listing = null)));
+}
+
+gatewayListeners.votes = (changed) => {
+  const rows: Delegate[] = [];
+  for (const v of changed) {
+    followed.add(v.publicKey);
+    const old = byPk.get(v.publicKey);
+    if (!old) continue; // new: its whole row comes with `validators`
+    rows.push({ ...($state.snapshot(old) as Delegate), votes: v.votes, rank: v.rank, isResigned: v.resigned, production: { approval: approvalOf(v.votes) } });
+  }
+  merge(rows);
+  takeVoters(changed);
+};
+
+gatewayListeners.validators = (list) => {
+  for (const v of list) followed.add(v.publicKey);
+  merge(list.map(mapRow));
+  takeVoters(list);
+  persist();
+};
+
+gatewayListeners.lost = () => {
+  if (Date.now() - topAt > 10_000) void refreshTop("interactive");
+};
+
+/** Start the directory: cached copy first (instant), then the indexer or the API. */
 export function startDirectory() {
-  const cached = load<{ at: number; complete: boolean; list: Delegate[] }>(dirKey());
+  const cached = load<{ at: number; listAt?: number; complete: boolean; list: Delegate[] }>(dirKey());
   if (cached?.list?.length) {
     dir.list = cached.list;
     dir.loaded = true;
     dir.complete = cached.complete;
     index();
   }
-  const stale = !cached || Date.now() - cached.at > DIRECTORY_TTL || !cached.complete;
   // cached voter counts show at once, even expired ones; expired ones are refetched in the background
   const v = load<{ at: number; counts: Record<string, number> }>(votersKey());
   if (v?.counts) {
@@ -235,34 +327,57 @@ export function startDirectory() {
     }
   }
 
-  if (stale) fullLoad = loadAll().catch(() => {});
-  else refreshTop("background");
+  // the full list of an earlier visit is good for DIRECTORY_TTL (the snapshot brings the top 100)
+  listAt = cached?.complete ? (cached.listAt ?? 0) : 0;
+  void gatewayStart.then(async (ok) => {
+    if (ok && (await (listing ?? dir.complete))) return;
+    if (!dir.complete || Date.now() - (cached?.at ?? 0) > DIRECTORY_TTL) fullLoad = loadAll().catch(() => {}).finally(() => (fullLoad = null));
+    else refreshTop("background");
+  });
+  followDirectory();
+}
+
+/** Adds blocks to their validators' totals; blocks counted before change nothing. */
+function countBlocks(blocks: Block[]) {
+  for (const b of blocks) {
+    const d = byPk.get(b.generator.publicKey);
+    if (d && (!d.blocks.last || d.blocks.last.height < b.height)) {
+      d.blocks.produced++;
+      d.blocks.last = { id: b.id, height: b.height, timestamp: b.timestamp };
+      const add = (a: string, c: string) => String(BigInt(a) + BigInt(c));
+      d.forged = { fees: add(d.forged.fees, b.forged.fee), rewards: add(d.forged.rewards, b.forged.reward), total: add(add(d.forged.total, b.forged.fee), b.forged.reward) };
+    }
+  }
+}
+gatewayListeners.blocks = countBlocks;
+
+function followDirectory() {
   // blocks are not followed while the tab is hidden: read the votes again when it is back
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && Date.now() - topAt > 10_000) refreshTop("interactive");
+    // (a moment later: the indexer usually has it all by then)
+    setTimeout(() => {
+      if (!document.hidden && !usable() && Date.now() - topAt > 10_000) refreshTop("interactive");
+    }, 1000);
   });
   setInterval(() => {
-    if (!document.hidden && !fullLoad) fullLoad = loadAll().catch(() => {}).finally(() => (fullLoad = null));
+    if (document.hidden) return;
+    if (usable()) void readList();
+    else if (!fullLoad) fullLoad = loadAll().catch(() => {}).finally(() => (fullLoad = null));
   }, DIRECTORY_TTL);
 
   // votes move with transactions: refresh the top page when a block brings some, and at each
   // round change (block rewards move them too)
   let lastRound = 0;
   onNewBlocks((blocks, txs) => {
-    onVoteMoves(blocks, txs);
-    for (const b of blocks) {
-      const d = byPk.get(b.generator.publicKey);
-      if (d && (!d.blocks.last || d.blocks.last.height < b.height)) {
-        d.blocks.produced++;
-        d.blocks.last = { id: b.id, height: b.height, timestamp: b.timestamp };
-      }
-    }
+    const polled = !usable();
+    if (polled) onVoteMoves(blocks, txs);
+    countBlocks(blocks);
     // Core ranks delegates anew when a round's last block is applied: read the ranking right then, so
     // it is up before the new round's first block, and once more at that block (a node behind the
     // load balancer may lag). Every visible tab does (not just the polling one).
     const tip = blocks[blocks.length - 1].height;
     const r = roundOf(tip);
-    if (!document.hidden && (roundOf(tip + 1) !== r || (lastRound && r !== lastRound))) refreshTop("interactive");
+    if (polled && !document.hidden && (roundOf(tip + 1) !== r || (lastRound && r !== lastRound))) refreshTop("interactive");
     lastRound = r;
   });
 }
@@ -282,8 +397,14 @@ const VOTER_TRIES = 3;
  * (or refreshes) in one go instead of row by row. Old counts stay on screen until then.
  */
 export function wantVoters(pks: string[]) {
+  wanted = pks;
+  void gatewayStart.then(() => wanted === pks && countVoters(pks)); // the snapshot brings most of them
+}
+let wanted: string[] = [];
+function countVoters(pks: string[]) {
   if (votersAt && Date.now() - votersAt > VOTERS_TTL) {
-    fetched = new Set();
+    // the indexer keeps its counts current
+    fetched = new Set(usable() ? [...followed].filter((pk) => (byPk.get(pk)?.rank || 1e9) <= 100) : []);
     votersAt = 0;
   }
   votersQueue = pks.filter((pk) => !fetched.has(pk));
@@ -352,7 +473,8 @@ const MAX_GAP = 51;
 
 const windowSlots = () => Math.round((MISSED_WINDOW_HOURS * 3600) / chain.blocktime);
 
-type Point = { height: number; slot: number; pk?: string };
+/** `missed`: who missed a turn right before it, when the indexer said so */
+type Point = { height: number; slot: number; pk?: string; missed?: string[] };
 
 /** Where each recent round's scanned blocks sit (slot % 51 -> generator), for `guessOrder`. */
 const roundSeen = new Map<number, Map<number, string>>();
@@ -383,6 +505,7 @@ async function orderFor(round: number): Promise<string[]> {
 
 async function gapEvents(a: Point, b: Point): Promise<MissedEvent[]> {
   if (b.slot - a.slot <= 1) return [];
+  if (b.missed?.length === b.slot - a.slot - 1) return b.missed.slice(0, MAX_GAP).map((pk, i) => ({ slot: a.slot + 1 + i, height: b.height, pk }));
   const order = await orderFor(roundOf(b.height));
   const out: MissedEvent[] = [];
   // the missing block would have had b's height, so b's round order decides who missed (Core uses the
@@ -423,7 +546,7 @@ function recount() {
   save(scanKey(), scan);
 }
 
-const toPoint = (b: Block): Point => ({ height: b.height, slot: slotOf(b.timestamp.epoch), pk: b.generator.publicKey });
+const toPoint = (b: Block): Point => ({ height: b.height, slot: slotOf(b.timestamp.epoch), pk: b.generator.publicKey, missed: b.missed });
 
 /** Blocks in [from, to] (at most 100) as points: the live window first, then by height or one list query. */
 async function rangeAsc(from: number, to: number, priority: "bulk" | "background" = "bulk") {
@@ -583,14 +706,35 @@ async function fillBack() {
   }
 }
 
+/** The indexer's snapshot has the whole window's missed turns: nothing to scan. */
+let adopted = false;
+function adoptMissed(s: GwSnapshot) {
+  if (!s.missed.complete) return; // its history is too short: scan as without it
+  adopted = true;
+  const tip = s.blocks[0];
+  const state: ScanState = {
+    lo: s.from,
+    loSlot: Math.min(slotAt(s.missed.since), slotAt(nowMs()) - windowSlots()),
+    hi: tip.height,
+    hiSlot: slotOf(tip.timestamp.epoch),
+    events: s.missed.turns.map(([height, slot, , pk]) => ({ height, slot, pk })),
+  };
+  void enqueue(async () => {
+    scan = state;
+    recount();
+    await catchUp(); // blocks shown before the snapshot came
+  });
+}
+
 export async function startMissedScan() {
   missed.windowHours = MISSED_WINDOW_HOURS;
   const tip = live.tip;
   if (!tip || scanning) return;
   scanning = true;
-  scan = load<ScanState>(scanKey());
+  if (!adopted) scan = load<ScanState>(scanKey());
+  await queue; // a snapshot being taken over
   // stale or broken cache: start over
-  if (!scan || scan.hi > tip.height || tip.height - scan.hi > windowSlots()) scan = null;
+  if (!adopted && (!scan || scan.hi > tip.height || tip.height - scan.hi > windowSlots())) scan = null;
   await enqueue(async () => {
     if (!scan && !(await freshScan())) return;
     recount();

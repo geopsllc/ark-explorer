@@ -10,7 +10,9 @@
  *   and the lane is busy, up to SINGLE_MAX_BUSY are read one by one rather than waiting.
  */
 import { get, rangeWait, type Priority } from "./api";
-import type { Block } from "./types";
+import { hasHeight, read, ready } from "./gateway";
+import type { Block, Transaction } from "./types";
+import { inBlock } from "./txinfo";
 
 /** Up to this many missing heights are always read one by one. */
 const SINGLE_MAX = 12;
@@ -20,6 +22,25 @@ const SINGLE_MAX_BUSY = 25;
 /** The newest block (`/blocks/last`, not limited). */
 export async function lastBlock(priority: Priority, signal?: AbortSignal): Promise<Block> {
   return (await get("/blocks/last", priority, signal)).data as Block;
+}
+
+/** A block (by ID or height) with its transactions: the indexer's when it has it (30 days), else the public API's. */
+export async function blockWithTxs(id: string, signal?: AbortSignal): Promise<{ block: Block; txs: Transaction[] }> {
+  await ready();
+  if (!/^\d+$/.test(id) || hasHeight(Number(id))) {
+    const r = await read<{ block: Block; transactions: Transaction[] }>(`/v1/blocks/${id}`, signal);
+    if (r?.block) return { block: r.block, txs: inBlock(r.transactions ?? [], r.block) };
+  }
+  const block = (await get(`/blocks/${id}`, "interactive", signal)).data as Block;
+  const txs: Transaction[] = [];
+  if (block.transactions) {
+    for (let page = 1; page <= 3 && txs.length < block.transactions; page++) {
+      const body = await get(`/blocks/${block.id}/transactions?page=${page}&limit=100`, "interactive", signal);
+      txs.push(...(body.data as Transaction[]));
+      if (body.data.length < 100) break;
+    }
+  }
+  return { block, txs: inBlock(txs, block) };
 }
 
 /** One block by height; null if it does not exist (yet). */
@@ -62,6 +83,12 @@ export async function blocksRange(
   for (const b of have) if (b.height >= from && b.height <= to) got.set(b.height, b);
   const missing: number[] = [];
   for (let h = from; h <= to; h++) if (!got.has(h)) missing.push(h);
+  if (missing.length && priority !== "live" && hasHeight(missing[0]) && hasHeight(missing[missing.length - 1])) {
+    const hi = missing[missing.length - 1];
+    const r = await read<{ data: Block[] }>(`/v1/blocks?before=${hi + 1}&limit=${hi - missing[0] + 1}`, signal);
+    for (const b of r?.data ?? []) if (b.height >= from && b.height <= to && !got.has(b.height)) got.set(b.height, b);
+    missing.splice(0, missing.length, ...missing.filter((h) => !got.has(h)));
+  }
   if (missing.length) {
     const lo = missing[0];
     const hi = missing[missing.length - 1];

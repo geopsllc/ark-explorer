@@ -5,6 +5,7 @@
   import Copy from "../components/Copy.svelte";
   import { ApiError, get } from "../lib/api";
   import { attachHeights } from "../lib/heights.svelte";
+  import { read } from "../lib/gateway";
   import { live, onNewBlocks } from "../lib/live.svelte";
   import { loader } from "../lib/loader.svelte";
   import { delegateByPk } from "../lib/delegates.svelte";
@@ -15,6 +16,9 @@
   let { id }: { id: string } = $props();
 
   const l = loader(async (signal) => {
+    // the indexer has the last 30 days, with their heights
+    const recent = (await read<{ data: Transaction }>(`/v1/transactions/${id}`, signal))?.data;
+    if (recent) return { tx: recent, pending: false };
     try {
       const t = (await get(`/transactions/${id}`, "interactive", signal)).data as Transaction;
       await attachHeights([t], signal);

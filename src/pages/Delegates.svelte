@@ -34,7 +34,10 @@
   const roundStatus = $derived(live.round ? validatorStatus(live.round, tipSlot, curSlot, n) : new Map<string, TurnStatus>());
   /** Forging View: one row per slot; grows by one row per missed slot */
   const slotRows = $derived(live.round ? roundSlots(live.round, tipSlot, curSlot, n) : []);
-  const forgingNow = $derived(live.round ? byPk.get(forgerOf(live.round, curSlot, tipSlot, n) ?? "") : undefined);
+  // (right after a round's last block the slot is still that block's, not the new round's)
+  const forgingNow = $derived(
+    live.tip && curSlot <= tipSlot ? byPk.get(live.tip.generator.publicKey) : live.round ? byPk.get(forgerOf(live.round, curSlot, tipSlot, n) ?? "") : undefined,
+  );
   const nextUp = $derived(live.round ? byPk.get(forgerOf(live.round, curSlot + 1, tipSlot, n) ?? "") : undefined);
   /** the slot after this one starts a new round (if the blocks in flight arrive) */
   const nextIsNewRound = $derived(!!live.round && curSlot + 1 > roundEnd);

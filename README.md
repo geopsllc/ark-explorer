@@ -2,13 +2,13 @@
 
 A fast, lightweight, self-hostable block explorer for the [ARK](https://ark.io) blockchain (ARK Core v3 mainnet). It
 is a static site: build it once, copy the `dist/` folder to any webserver, done. There is no backend, database or
-indexer to run; every visitor's browser reads the official public ARK API (`api.ark.io`) directly.
+indexer to run; every visitor's browser reads the Core v3 indexer (`arki.geops.net`) and the official public ARK API (`api.ark.io`) directly.
 
 Live instance: **https://ark.geops.net**
 
 > **Independent community project.** ARK Explorer is not affiliated with, endorsed by or supported by ARK.io / ARK SCIC.
-> "ARK" is used only to describe the blockchain this tool reads. Data comes from the official public ARK API and is
-> shown as-is, without warranty (see the [MIT license](LICENSE)).
+> "ARK" is used only to describe the blockchain this tool reads. Data comes from the Core v3 indexer and the official
+> public ARK API and is shown as-is, without warranty (see the [MIT license](LICENSE)).
 
 ## Features
 
@@ -46,8 +46,13 @@ Live instance: **https://ark.geops.net**
 
 ## How "near-live" works
 
-New blocks show up about **1–2 seconds after they are forged**, and normal use costs about **12 API requests per
-minute**. These numbers come from load-testing `api.ark.io` (November 2026):
+Live data comes from the [Core v3 indexer](https://arki.geops.net/v1/health): one snapshot and one stream per browser, no
+public API requests (`src/lib/gateway.ts`). It also serves blocks and transactions of the last 30 days. When it is
+unreachable, refuses the stream or falls behind the public API, the browser polls the public API until it is back. Wallets,
+older history and the shares page always use the public API.
+
+**Without the indexer**, new blocks show up about **1–2 seconds after they are forged**, and normal use costs about **12
+API requests per minute**. These numbers come from load-testing `api.ark.io` (November 2026):
 
 | Measured | What the explorer does |
 |---|---|
@@ -68,7 +73,7 @@ This was checked against a full mainnet round, and all 51 slots matched. Countdo
 If the visitor's clock is off, the explorer corrects it using the arrival times of new blocks.
 
 **Missed blocks** aren't available from the API, so the explorer works them out from gaps between block timestamps
-plus the forging order. The first visit scans the last 24 h in the background (about 110 requests over a couple of
+plus the forging order (the indexer has them ready). Without it, the first visit scans the last 24 h in the background (about 110 requests over a couple of
 minutes). The result is cached, so later visits only check new blocks.
 
 ## Install
@@ -171,6 +176,7 @@ needs a rebuild:
 |---|---|---|
 | `TITLE` | `ARK Explorer` | Name shown in the header. The browser tab title is in `index.html`. |
 | `REQUEST_BUDGET` | `170` | Requests per minute one browser may send. Keep it under the API's limit of 200 per IP. |
+| `GATEWAY` | `https://arki.geops.net` | Snapshot, live stream and the last 30 days; `""` uses the public API only (or build with `VITE_GATEWAY=`). |
 | `MISSED_WINDOW_HOURS` | `24` | How far back missed blocks are counted. Each hour costs ~5 extra requests on a visitor's first visit. |
 
 The API's rate limit counts each visitor's IP separately, since requests come from their own browser. Visitors never
@@ -199,6 +205,7 @@ site is under 50 KB gzipped.
 | File | What it does |
 |---|---|
 | `src/lib/api.ts` | Request budget, priorities, timeouts, retries, failover and deep paging |
+| `src/lib/gateway.ts` | Indexer snapshot, stream, resume, single reads and fallback |
 | `src/lib/live.svelte.ts` | Slot-aware poller, leader tab election and live state |
 | `src/lib/chain.ts` | Slot and round math and the forging-order shuffle |
 | `src/lib/roundview.ts` | Who forges which slot of the round, extra turns, and forging health (pure functions) |
