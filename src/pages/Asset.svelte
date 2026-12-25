@@ -5,6 +5,7 @@
   import { onDestroy, untrack } from "svelte";
   import Addr from "../components/Addr.svelte";
   import Copy from "../components/Copy.svelte";
+  import Sym from "../components/Sym.svelte";
   import Pager from "../components/Pager.svelte";
   import TxTable from "../components/TxTable.svelte";
   import { indexer } from "../lib/api";
@@ -110,6 +111,9 @@
   ]);
 </script>
 
+<!-- a tile's amount: whole from 1,000 up, so that it fits on phones too -->
+{#snippet tile(v: string)}{unitsText(v, a!.decimals, BigInt(v || "0") >= 1000n * 10n ** BigInt(a!.decimals) ? 0 : 2)}{#if isRootAsset(a!.id)}<Sym />{:else}{" "}<span class="unit">{a!.symbol}</span>{/if}{/snippet}
+
 <div class="page">
   <div class="page-head">
     <div>
@@ -129,7 +133,7 @@
     <div class="stats">
       <div class="stat">
         <div class="label">Supply</div>
-        <div class="value">{unitsText(a.supply, a.decimals, 2)} <span class="unit">{a.symbol}</span></div>
+        <div class="value" title="{amt(a.supply)} {a.symbol}">{@render tile(a.supply)}</div>
         <div class="sub">{a.decimals} decimals</div>
       </div>
       <div class="stat">
@@ -138,11 +142,11 @@
       </div>
       <div class="stat">
         <div class="label">Burned</div>
-        <div class="value">{unitsText(a.burned, a.decimals, 2)} <span class="unit">{a.symbol}</span></div>
+        <div class="value" title="{amt(a.burned)} {a.symbol}">{@render tile(a.burned)}</div>
       </div>
       <div class="stat">
         <div class="label">Locked</div>
-        <div class="value">{unitsText(a.locked, a.decimals, 2)} <span class="unit">{a.symbol}</span></div>
+        <div class="value" title="{amt(a.locked)} {a.symbol}">{@render tile(a.locked)}</div>
         <div class="sub" title="in open time locks and hash locks">in open locks</div>
       </div>
     </div>
@@ -221,7 +225,6 @@
 
 <style>
   .unit {
-    font-size: 0.55em;
     color: var(--muted);
     font-weight: 500;
   }

@@ -79,7 +79,6 @@
   /* a native asset's symbol after its amount, like the ROOT glyph but in text */
   .asym {
     margin-left: 0.3em;
-    font-size: 0.82em;
     color: var(--muted);
     letter-spacing: 0.02em;
   }
