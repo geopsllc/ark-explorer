@@ -176,7 +176,7 @@
     </form>
     <div class="right-side">
       <span class="pill {statusClass}" title={stalled ? "The API answers, but the chain has made no block for over a minute" : live.error || (live.gateway ? "Live from the gateway" : live.leader ? "This tab polls the API" : "Another tab polls the API and shares updates")}>
-        <span class="dot" class:pulse={live.status === "live" && !stalled}></span>
+        <span class="dot"></span>
         {stalled ? "Stalled" : statusText[live.status]}
         {#if live.head}<a class="height" href="#/block/{live.head.height}">#{formatInt(live.head.height)}</a>{/if}
       </span>
@@ -189,8 +189,7 @@
     position: sticky;
     top: 0;
     z-index: 10;
-    background: rgba(24, 24, 27, 0.88);
-    backdrop-filter: blur(10px);
+    background: rgba(24, 24, 27, 0.97); /* no blur behind it: it is redone with every redraw */
     border-bottom: 1px solid var(--border);
   }
   .inner {
