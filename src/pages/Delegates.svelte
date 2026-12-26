@@ -271,9 +271,9 @@
                   {:else if st.kind === "forged"}
                     <a class="pill rp green" href="#/block/{st.height}" title={`Forged block #${formatInt(st.height)}`}>{formatInt(st.height)}</a>
                   {:else if st.kind === "forging"}
-                    <span class="pill rp accent" title="Its slot is running now"><span class="dot pulse"></span>Now</span>
+                    <span class="pill rp accent" title="Its slot is running now"><span class="dot"></span>Now</span>
                   {:else if st.kind === "late"}
-                    <span class="pill rp warn" title="Its slot has ended, block not seen yet"><span class="dot pulse"></span>Late</span>
+                    <span class="pill rp warn" title="Its slot has ended, block not seen yet"><span class="dot"></span>Late</span>
                   {:else if st.kind === "missed"}
                     <span class="pill rp red" title="Its slot passed without a block">Missed</span>
                   {:else}
