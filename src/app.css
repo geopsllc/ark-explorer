@@ -215,8 +215,16 @@ table.dense td {
   padding-top: 6px;
   padding-bottom: 6px;
 }
+/* live rows keep one height in whole pixels whatever is in them: the slightest change moves the
+   page and flashes the scroll bar when it is scrolled to the end */
+table.dense td {
+  height: 34px;
+  line-height: 20px;
+}
 table.dense .pill {
   padding: 1px 8px;
+  line-height: 18px;
+  vertical-align: top; /* not on the baseline, which a dot in the pill moves */
 }
 tr:last-child td {
   border-bottom: 0;
