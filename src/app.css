@@ -232,15 +232,22 @@ tr:last-child td {
 tbody tr:hover td {
   background: rgba(255, 255, 255, 0.025);
 }
-tr.flash td {
-  animation: flash 1.6s steps(8); /* 8 redraws, not one per screen refresh */
+/* one overlay fading over the row: fading every cell's background repaints them all on each frame */
+tr.flash {
+  position: relative;
+}
+tr.flash::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: rgba(115, 191, 255, 0.16);
+  opacity: 0;
+  animation: flash 1.6s ease-out;
 }
 @keyframes flash {
   from {
-    background: rgba(115, 191, 255, 0.16);
-  }
-  to {
-    background: transparent;
+    opacity: 1;
   }
 }
 tr.current td {

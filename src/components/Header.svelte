@@ -189,7 +189,7 @@
     position: sticky;
     top: 0;
     z-index: 10;
-    background: rgba(24, 24, 27, 0.97); /* no blur behind it: it is redone with every redraw */
+    background: rgb(24, 24, 27); /* solid: a blur behind it is redone with every redraw */
     border-bottom: 1px solid var(--border);
   }
   .inner {
