@@ -82,11 +82,11 @@ function index() {
   dir.version++;
 }
 
-/** Seated by seat, then the rest by vote rank, the resigned last. */
+/** Seated by seat (also one that resigned and waits for its swap), then the rest by vote rank, the resigned last. */
 const sortList = (list: Delegate[]) =>
   list.sort(
     (a, b) =>
-      Number(a.isResigned) - Number(b.isResigned) ||
+      Number(a.isResigned && !a.rank) - Number(b.isResigned && !b.rank) ||
       (a.rank || 1e9) - (b.rank || 1e9) ||
       (a.voteRank || 1e9) - (b.voteRank || 1e9) ||
       a.username.localeCompare(b.username),
@@ -269,7 +269,7 @@ const looked = new Set<string>();
 async function lookUpLastBlocks() {
   const oldest = live.blocks.at(-1)?.height ?? 0;
   for (const d of dir.list) {
-    if (!d.seated || d.isResigned || (d.blocks.last && d.blocks.last.height >= oldest) || looked.has(d.address)) continue;
+    if (!d.seated || (d.blocks.last && d.blocks.last.height >= oldest) || looked.has(d.address)) continue;
     looked.add(d.address);
     try {
       const r = await indexer("/search/blocks", { validator_identifier: { address: d.address }, limit: 1 }, "bulk");

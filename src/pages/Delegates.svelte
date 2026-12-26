@@ -19,9 +19,10 @@
   const PAGE = 50;
 
   const n = $derived(chain.activeDelegates);
-  const active = $derived(dir.list.filter((d) => !d.isResigned && d.rank > 0 && d.rank <= n));
+  /** seated: a resigned validator keeps its seat (and its turns) until an election check swaps it out */
+  const active = $derived(dir.list.filter((d) => d.rank > 0 && d.rank <= n));
   const standby = $derived(dir.list.filter((d) => !d.isResigned && !(d.rank > 0 && d.rank <= n)));
-  const resigned = $derived(dir.list.filter((d) => d.isResigned));
+  const resigned = $derived(dir.list.filter((d) => d.isResigned && !(d.rank > 0 && d.rank <= n)));
   const byPk = $derived(new Map(dir.list.map((d) => [d.publicKey, d])));
 
   // IceRoot rounds are 53 time slots, one per seated validator (see lib/roundview.ts)
@@ -107,14 +108,15 @@
   });
   /**
    * The seating queue: waiting validators that out-rank a seated one, best first, each paired with
-   * the seated one it would replace (the k-th best waiting against the k-th worst seated). One seat
+   * the seated one it would replace (the k-th best waiting against the k-th worst seated, the
+   * resigned being the worst). One seat
    * changes per election check, and no check picks while a recorded swap waits for finality. A swap
    * takes its seat at the first round start after its check is final (normally two rounds).
    */
   const queue = $derived.by(() => {
     const r = live.round?.number ?? 0;
     if (!r || !checkRound) return new Map<string, { ms: number; round: number; check: number; recorded: boolean }>();
-    const seated = active.filter((d) => d.voteRank && d.pending?.role !== "leaving").map((d) => d.voteRank!).sort((a, b) => b - a);
+    const seated = active.filter((d) => (d.voteRank || d.isResigned) && d.pending?.role !== "leaving").map((d) => (d.isResigned ? 1e9 : d.voteRank!)).sort((a, b) => b - a);
     const waiting = standby.filter((d) => d.voteRank && !d.isResigned && d.pending?.role !== "entering").sort((a, b) => a.voteRank! - b.voteRank!);
     const out = new Map<string, { ms: number; round: number; check: number; recorded: boolean }>();
     const at = (round: number) => slotMs(roundFirstSlot(round));
@@ -234,7 +236,8 @@
             {#each visible as { pos, d, key, st: slotSt } (key)}
               {@const st = slotSt ?? roundStatusOf(d.publicKey)}
               {@const h = st ? health(d) : null}
-              {@const off = !d.isResigned && !!d.voteRank && (d.seated ? d.voteRank > n : d.voteRank <= n)}
+              {@const out = d.isResigned && !!d.seated}
+              {@const off = out || (!d.isResigned && !!d.voteRank && (d.seated ? d.voteRank > n : d.voteRank <= n))}
               <tr
                 class:current={st?.kind === "forging"}
                 class:flash={st?.kind === "forged" && st.height === live.head?.height}
@@ -246,7 +249,7 @@
                   class="num narrow c-vr"
                   class:muted={!off}
                   class:warn={off}
-                  title={off ? (d.seated ? `Out-ranked: ${d.voteRank} by votes, still seated until an election check swaps it out` : `Ranks ${d.voteRank} by votes: waits for an election check to take a seat`) : "Rank by votes"}
+                  title={out ? "Resigned: keeps its seat until an election check swaps it out" : off ? (d.seated ? `Out-ranked: ${d.voteRank} by votes, still seated until an election check swaps it out` : `Ranks ${d.voteRank} by votes: waits for an election check to take a seat`) : "Rank by votes"}
                 >{d.voteRank ?? "–"}</td>
                 <td>
                   <span class="name">
