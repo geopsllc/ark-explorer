@@ -233,7 +233,7 @@ tbody tr:hover td {
   background: rgba(255, 255, 255, 0.025);
 }
 tr.flash td {
-  animation: flash 1.6s ease-out;
+  animation: flash 1.6s steps(8); /* 8 redraws, not one per screen refresh */
 }
 @keyframes flash {
   from {
@@ -286,14 +286,7 @@ tr.dim td {
   background: currentColor;
   flex: none;
 }
-.dot.pulse {
-  animation: pulse 1.2s ease-in-out infinite;
-}
-@keyframes pulse {
-  50% {
-    opacity: 0.35;
-  }
-}
+/* no endless animations: one alone redraws the whole window at every screen refresh */
 
 /* segmented switch */
 .seg {
@@ -414,7 +407,6 @@ select:focus {
   width: 80px;
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.07);
-  animation: pulse 1.4s ease-in-out infinite;
 }
 .bar {
   height: 4px;

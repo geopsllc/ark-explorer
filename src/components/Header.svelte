@@ -174,7 +174,7 @@
     </form>
     <div class="right-side">
       <span class="pill {statusClass}" title={live.error || (live.gateway ? "Live from the indexer" : live.leader ? "This tab polls the API" : "Another tab polls the API and shares updates")}>
-        <span class="dot" class:pulse={live.status === "live"}></span>
+        <span class="dot"></span>
         {statusText[live.status]}
         {#if live.tip}<a class="height" href="#/block/{live.tip.height}">#{formatInt(live.tip.height)}</a>{/if}
       </span>
@@ -187,8 +187,7 @@
     position: sticky;
     top: 0;
     z-index: 10;
-    background: rgba(24, 24, 27, 0.88);
-    backdrop-filter: blur(10px);
+    background: rgba(24, 24, 27, 0.97); /* no blur behind it: it is redone with every redraw */
     border-bottom: 1px solid var(--border);
   }
   .inner {

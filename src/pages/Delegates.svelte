@@ -209,9 +209,9 @@
                   {:else if st.kind === "forged"}
                     <a class="pill rp green" href="#/block/{st.height}" title={st.blocks > 1 ? `Forged ${st.blocks} blocks this round (extra turns after missed slots); last #${formatInt(st.height)}` : `Forged block #${formatInt(st.height)}`}>{formatInt(st.height)}{#if st.blocks > 1}<span class="times">×{st.blocks}</span>{/if}</a>
                   {:else if st.kind === "forging"}
-                    <span class="pill rp accent" title={st.turn > 1 ? `Forging now (turn ${st.turn} this round)` : "Forging now"}><span class="dot pulse"></span>Now{#if st.turn > 1}<span class="times">#{st.turn}</span>{/if}</span>
+                    <span class="pill rp accent" title={st.turn > 1 ? `Forging now (turn ${st.turn} this round)` : "Forging now"}><span class="dot"></span>Now{#if st.turn > 1}<span class="times">#{st.turn}</span>{/if}</span>
                   {:else if st.kind === "late"}
-                    <span class="pill rp warn" title="Slot passed, block not seen yet"><span class="dot pulse"></span>Late</span>
+                    <span class="pill rp warn" title="Slot passed, block not seen yet"><span class="dot"></span>Late</span>
                   {:else if st.kind === "missed"}
                     <span class="pill rp red" title={st.misses > 1 ? `Missed ${st.misses} turns this round` : "Missed its slot"}>Missed{#if st.misses > 1}<span class="times">×{st.misses}</span>{/if}</span>
                   {:else}

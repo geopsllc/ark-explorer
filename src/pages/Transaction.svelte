@@ -53,7 +53,7 @@
       {#if t}<p>{pending ? "Waiting for a block" : `Confirmed ${ago(t.timestamp.unix, live.now)}`}</p>{/if}
     </div>
     {#if t}
-      {#if pending}<span class="pill warn"><span class="dot pulse"></span>Pending</span>
+      {#if pending}<span class="pill warn"><span class="dot"></span>Pending</span>
       {:else}<span class="pill green">{formatInt(confirmations)} confirmations</span>{/if}
     {/if}
   </div>
