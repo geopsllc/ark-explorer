@@ -324,6 +324,7 @@
   .name {
     display: inline-flex;
     align-items: center;
+    vertical-align: top;
     gap: 8px;
   }
   /* columns drop out least-important first; breakpoints from the measured natural widths */
@@ -377,7 +378,7 @@
     --trunc: 170px;
     font-size: 15px;
     font-weight: 500;
-    line-height: 1.35;
+    line-height: 20px;
   }
   @media (max-width: 659px) {
     .name .trunc {
