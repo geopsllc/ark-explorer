@@ -9,6 +9,7 @@
   import { route, setQuery } from "../lib/router.svelte";
   import { formatInt } from "../lib/format";
   import { mapTx } from "../lib/ice";
+  import { readAhead } from "../lib/resigns.svelte";
   import type { Transaction } from "../lib/types";
 
   const SIZE = 25;
@@ -132,6 +133,7 @@
       return attachTimes(pageOf(e, f, p), signal);
     }
     capped = counting = false;
+    if (f.key === "resignations") readAhead();
     const r = await indexer("/search/transactions", { type: f.type, offset: (page - 1) * SIZE, limit: SIZE }, "interactive", signal);
     totals[f.key] = Number(r.total_count ?? 0);
     return attachTimes(toTxs(r), signal);

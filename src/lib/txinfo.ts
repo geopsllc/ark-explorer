@@ -1,5 +1,6 @@
 import { sameAddress } from "./ice";
 import { isRootAsset } from "./assets.svelte";
+import { revokedOrigin } from "./resigns.svelte";
 import type { Block, Transaction } from "./types";
 
 const NAMES: Record<string, string> = {
@@ -41,6 +42,7 @@ export function txTypeName(t: Pick<Transaction, "typeName" | "body">): string {
   if (t.typeName === "SHARE_DECLARE" && t.body?.share_basis_points !== undefined) return "Declared:";
   if (t.typeName === "NAME_REGISTER" && t.body?.name) return "Username:";
   if (t.typeName === "NAME_CLAIM" && t.body?.name) return "Username claim:";
+  if (t.typeName === "VALIDATOR_RESIGN" && t.body?.kind) return t.body.kind === "revoke" ? "Revoked:" : "Self-resigned:";
   return NAMES[t.typeName] ?? t.typeName.toLowerCase().replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 }
 
@@ -118,10 +120,10 @@ export function inBlock(txs: Transaction[], block: Block): Transaction[] {
 }
 
 /**
- * What a declaration or name registration says, shown after its type name: "95% daily",
- * "34.5% weekly", "demosnow" (from the body, no lookup).
+ * What a declaration, name registration or resignation says, shown after its type name: "95% daily",
+ * "34.5% weekly", "demosnow", "temporary" (from the body; only a revoke is looked up).
  */
-export function txTypeDetail(t: Pick<Transaction, "typeName" | "body">): string {
+export function txTypeDetail(t: Transaction): string {
   const b = t.body ?? {};
   if (t.typeName === "SHARE_DECLARE" && b.share_basis_points !== undefined) {
     const pct = (Number(b.share_basis_points) / 100).toLocaleString("en-US", { maximumFractionDigits: 2 });
@@ -130,5 +132,27 @@ export function txTypeDetail(t: Pick<Transaction, "typeName" | "body">): string 
     return `${pct}%${every ? " " + every : ""}`;
   }
   if ((t.typeName === "NAME_REGISTER" || t.typeName === "NAME_CLAIM") && b.name) return String(b.name);
+  if (t.typeName === "VALIDATOR_RESIGN" && b.kind) {
+    // every resignation transaction is the validator's own: the network resigns without one
+    if (b.kind !== "revoke") return String(b.kind);
+    const o = revokedOrigin(t);
+    return o === undefined ? "…" : o === "auto" ? "auto-resignation" : o === "own" ? "own resignation" : "resignation";
+  }
   return "";
+}
+
+/** Colour of that detail: green, but a resignation amber (temporary) or red (permanent). */
+export function txTypeTone(t: Transaction): "green" | "warn" | "red" {
+  if (t.typeName !== "VALIDATOR_RESIGN" || t.body?.kind === "revoke") return "green";
+  return t.body?.kind === "permanent" ? "red" : "warn";
+}
+
+/** The same in a few more words, for the hover title. */
+export function txTypeHint(t: Transaction): string | undefined {
+  if (t.typeName !== "VALIDATOR_RESIGN") return undefined;
+  if (t.body?.kind === "temporary") return "The validator resigned itself and can take it back";
+  if (t.body?.kind === "permanent") return "The validator resigned itself for good";
+  if (t.body?.kind !== "revoke") return undefined;
+  const o = revokedOrigin(t);
+  return o === "auto" ? "Took back the network's automatic resignation" : o === "own" ? "Took back its own temporary resignation" : "Took back a temporary resignation";
 }
