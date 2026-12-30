@@ -354,7 +354,8 @@ export function startDirectory() {
  * Votes cast and balances moved during a round count from the next one (totals are taken at each
  * round's start), so the snapshot shows them only then. The list shows them at once, as what the next
  * round's totals will be: the official totals of the round that began at `baseFirst`, plus the
- * changes of its transactions so far (votebook.ts). Vote ranks and the seat arrangement follow.
+ * changes of its transactions so far (votebook.ts). Vote ranks follow at once; the seats do not: the
+ * chain arranges them by votes only at the next round's start (applySeats).
  */
 let base = new Map<string, { votes: string; voters: number }>();
 let baseFirst = 0;
@@ -411,14 +412,6 @@ function applyChanges(changes: Awaited<ReturnType<typeof changesSince>>) {
   }
   if (!changed) return;
   rankByVotes();
-  // the seats are arranged by votes too (who holds a seat changes only at an election check)
-  dir.list
-    .filter((d) => d.seated && d.rank > 0)
-    .sort((a, b) => {
-      const x = BigInt(b.votes) - BigInt(a.votes);
-      return x > 0n ? 1 : x < 0n ? -1 : a.rank - b.rank;
-    })
-    .forEach((d, i) => (d.rank = i + 1));
   dir.list = sortList([...dir.list]);
   index();
   dir.version++;
