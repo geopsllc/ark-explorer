@@ -68,7 +68,10 @@ Method (per delegate)
    hours of forging it covered, so delay = first payout - (vote time + covered hours). With only
    one payout so far, the accrual rate comes from share * vote weight instead, so voters younger
    than 3 days count too once paid. A delay can drift (mainnet hash: 32-36 h late in Oct 2026, 24 h
-   in Dec), so samples from inside the window are used when there are any. When a delay is found,
+   in Dec), so samples from inside the window are used when there are any. Voters who joined before
+   the pool paid regularly are left out: they waited for the pool to start (goose read 99.5 h). With
+   no usable joiner, each voter's part of the payouts tells which day's votes they were paid on
+   (delay_from_weights). When a delay is found,
    the forging intervals are shifted by it and the delegate is analysed again.
 
 11. Votes during the window. Payouts were paid on the votes as they stood during the window, not
@@ -152,6 +155,7 @@ MOVES_DAYS = 14             # voters' balance changes are looked up this far bac
 VOTE_LOOKBACK_DAYS = 180    # new voters to measure payout delay from (votes are ~1/day network-wide)
 DELAY_MIN_DAYS = 3          # a voter needs this long for a first (partial) and a full payout
 DELAY_SAMPLES = 3
+DELAY_FIT_DAYS = 3          # delays tried when no new voter shows one (balance moves reach back 14 days)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1241,6 +1245,17 @@ def evaluate_payer(c, delegate, voters, payer, txs, now, reward, shift=0, votes=
     for w, ms in moved.items():
         net = sum(d for _, d in ms) / SATOSHI
         changes.append({"voter": w, "moved": round(net, 2), "ark": voters[w] / SATOSHI})
+    # paid out more than forged: income from elsewhere that the operator took out along with its own
+    # part (geop5 votes for goose and goose's payouts read as a 55% operator cut) is not from this pool
+    income = sum(d for ts, d in balance_moves(c, now).get(payer, ()) if d > 0 and brun["ts"] < ts <= win[-1]["last"])
+    extra = round(min(-(res.get("kept_pct") or 0), 100 * income / forged["forged"], res.get("operator_pct") or 0), 1) if forged["forged"] else 0
+    if extra > 0:
+        res["operator_pct"] = round(res["operator_pct"] - extra, 1)
+        res["kept_pct"] = round(res["kept_pct"] + extra, 1)
+        if res.get("operators"):
+            top = max(res["operators"], key=lambda o: o["pct"])
+            top["pct"] = round(max(0, top["pct"] - extra), 2)
+        res["flags"].append(f"the operator also withdrew income from other wallets (~{extra:g}% of forged, not counted)")
     res["vote_changes"] = changes
     res["votes_window"] = v_win / SATOSHI
     return res
@@ -1274,6 +1289,56 @@ def payout_wallet_candidates(c, delegate, voters, own_txs, now):
     return cands[:2]
 
 
+def was_paying(run_ts, t_vote, t_paid, now):
+    """Whether the pool was already paying regularly when the voter joined (method 10). A voter that
+    joined before the pool started, or during a break, waited for the pool, not for its delay."""
+    if t_vote < now - LOOKBACK_DAYS * 86400:     # payouts that old were not read
+        return True
+    ts = sorted(run_ts)
+    if len(ts) < 3 or t_vote < ts[0]:
+        return False
+    longest = 2 * statistics.median(b - a for a, b in zip(ts, ts[1:]))
+    return all(b - a <= longest for a, b in zip(ts, ts[1:]) if b > t_vote and a < t_paid)
+
+
+def delay_from_weights(c, delegate, voters, txs, now, votes):
+    """The payout delay without any new voter (method 10): votes change all the time, so each voter's
+    part of a payout shows which period's votes it was paid on. Whole days are tried; None unless one
+    fits clearly better than the others. No extra requests."""
+    picked = pick_window(group_runs(split_payouts(txs, voters)[0]), now)
+    if not picked or len(voters) < 2:
+        return None
+    pk = delegate["publicKey"]
+    mv = {w: moves_of(c, w, now) for w in voters}
+    spans = {w: vote_spans(votes[w], pk, True) if w in votes else [(None, None)] for w in voters}
+
+    def weight(w, t):
+        if not any((s is None or s < t) and (e is None or t <= e) for s, e in spans[w]):
+            return 0
+        return voters[w] - sum(d for ts, d in mv[w] if ts > t)
+
+    runs = [picked[0]] + picked[1]
+    errors = {}
+    for days in range(DELAY_FIT_DAYS + 1):
+        off = []
+        for a, b in zip(runs, runs[1:]):
+            got = {w: b["pays"].get(w, 0) for w in voters}
+            total = sum(got.values())
+            want, n = defaultdict(float), 24
+            for i in range(n):
+                t = a["ts"] + (b["ts"] - a["ts"]) * (i + 0.5) / n - days * 86400
+                ws = {w: weight(w, t) for w in voters if got[w]}
+                for w, x in ws.items():
+                    want[w] += x / max(sum(ws.values()), 1) / n
+            if total:
+                off.append(sum(abs(got[w] / total - want[w]) for w in voters))
+        errors[days] = statistics.mean(off) if off else 1.0
+    best, second = sorted(errors, key=errors.get)[:2]
+    if errors[best] <= 0.02 and errors[best] <= errors[second] / 2:
+        return best * 24.0
+    return None
+
+
 def with_delay(c, delegate, voters, payer, txs, now, reward, res, votes):
     """Measure the payout delay from new voters; re-analyse with intervals shifted by it."""
     pk = "+" + delegate["publicKey"]
@@ -1293,11 +1358,17 @@ def with_delay(c, delegate, voters, payer, txs, now, reward, res, votes):
     est = res["share_raw_pct"] / 100 if res.get("share_raw_pct") else None
     found = estimate_delay(samples, est, rate, int(delegate["votes"]), voters)
     found = [f for f in found if f["paid"] or now - f["voted"] >= DELAY_MIN_DAYS * 86400]
+    run_ts = [r["ts"] for r in group_runs(split_payouts(txs, voters)[0])]
+    # waiting for the pool to start only adds to the delay: a short one is right either way
+    found = [f for f in found if not f["paid"] or f["delay_h"] < 12
+             or was_paying(run_ts, f["voted"], f["voted"] + f["first_payout_h"] * 3600, now)]
     paid = [f for f in found if f["paid"]]
     use = [f for f in paid if now - f["voted"] <= WINDOW_DAYS * 86400] or paid
     delay = {"samples": found, "new_voters_checked": len(found),
              "delay_h": round(statistics.median(f["delay_h"] for f in use), 1) if use else None,
              "first_payout_h": round(statistics.median(f["first_payout_h"] for f in use), 1) if use else None}
+    if delay["delay_h"] is None:
+        delay["delay_h"] = delay_from_weights(c, delegate, voters, txs, now, votes)
     if delay["delay_h"] is not None and delay["delay_h"] < 0:     # paid before it could accrue: noise
         delay["delay_h"] = 0.0
     if delay["delay_h"] and delay["delay_h"] >= 1:
@@ -1310,7 +1381,7 @@ def with_delay(c, delegate, voters, payer, txs, now, reward, res, votes):
             again["flags"] += [f for f in res["flags"] if f.startswith("pays from a separate wallet")]
             res = again
     res["delay"] = delay
-    if delay["delay_h"] is not None:
+    if delay["first_payout_h"] is not None:
         res["flags"].append(f"payout delay ~{delay['delay_h']:g} h; new voters' first payout after "
                             f"~{delay['first_payout_h']:g} h ({len(paid)} new voter(s))")
     elif found:
