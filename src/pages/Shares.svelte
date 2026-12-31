@@ -143,6 +143,7 @@
     const h = d.intervalH;
     if (h >= 20 && h <= 28) return "daily";
     if (h >= 140 && h <= 196) return "weekly";
+    if (h > 16 && h < 20) return `every ${Math.round(h)} h`;
     if (h < 20) return `${Math.round(24 / h)}× a day`;
     return `every ${Math.round(h / 24)} days`;
   }
@@ -265,7 +266,7 @@
                       </div>
                       <div class="k">Payouts</div>
                       <div>
-                        {schedule(d)} <span class="faint">(every {hours(d.intervalH)}, {d.window.runs} payouts measured)</span>
+                        {schedule(d)} <span class="faint">({schedule(d).startsWith("every") ? "" : `every ${hours(d.intervalH)}, `}{d.window.runs} payouts measured)</span>
                         {#if d.perRun.length}<div class="runs">{#each d.perRun as p}<span class="pill" class:warn={Math.abs(p - d.effective) > 3}>{p}%</span>{/each}</div>{/if}
                       </div>
                       <div class="k">Payout delay</div>

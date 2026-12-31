@@ -1183,6 +1183,18 @@ def payout_wallet_candidates(c, delegate, voters, own_txs, now):
     return cands[:2]
 
 
+def was_paying(run_ts, t_vote, t_paid, now):
+    """Whether the pool was already paying regularly when the voter joined (method 10). A voter that
+    joined before the pool started, or during a break, waited for the pool, not for its delay."""
+    if t_vote < now - LOOKBACK_DAYS * 86400:     # payouts that old were not read
+        return True
+    ts = sorted(run_ts)
+    if len(ts) < 3 or t_vote < ts[0]:
+        return False
+    longest = 2 * statistics.median(b - a for a, b in zip(ts, ts[1:]))
+    return all(b - a <= longest for a, b in zip(ts, ts[1:]) if b > t_vote and a < t_paid)
+
+
 def with_delay(c, delegate, voters, payer, txs, now, reward, res, votes):
     """Measure the payout delay from new voters; re-analyse with intervals shifted by it."""
     pk = "+" + delegate["publicKey"]
@@ -1201,6 +1213,10 @@ def with_delay(c, delegate, voters, payer, txs, now, reward, res, votes):
     est = res["share_raw_pct"] / 100 if res.get("share_raw_pct") else None
     found = estimate_delay(samples, est, rate, int(delegate["votes"]), voters)
     found = [f for f in found if f["paid"] or now - f["voted"] >= DELAY_MIN_DAYS * 86400]
+    run_ts = [r["ts"] for r in group_runs(split_payouts(txs, voters)[0])]
+    # waiting for the pool to start only adds to the delay: a short one is right either way
+    found = [f for f in found if not f["paid"] or f["delay_h"] < 12
+             or was_paying(run_ts, f["voted"], f["voted"] + f["first_payout_h"] * 3600, now)]
     paid = [f for f in found if f["paid"]]
     recent = [f for f in paid if now - f["voted"] <= WINDOW_DAYS * 86400]
     use = recent or paid
